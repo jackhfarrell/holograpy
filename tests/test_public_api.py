@@ -1,0 +1,146 @@
+from math import pi
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import holograpy as hp
+
+
+def test_physical_wall_harmonics():
+    channel = hp.Channel(2 * pi, hp.Wall(-2, (0.1,)), hp.Wall(2, (0.3,), (0.04,)))
+    grid = hp.Mesh().grid(channel)
+    assert not grid.half
+    np.testing.assert_allclose(grid.width_cosines, [0.05])
+    np.testing.assert_allclose(grid.center_cosines, [0.2])
+    np.testing.assert_allclose(grid.center_sines, [0.02])
+    with pytest.raises(ValueError, match="centerline"):
+        hp.Mesh(half=True).grid(channel)
+
+
+@pytest.mark.parametrize(
+    "width, T, distances",
+    [
+        (60, None, (2, 0.65, 0.075, 0.0075, 0.00075, 0.000075, 0)),
+        (60, 0.1, (16, 0.7 / 0.1, 2, 0.65, 0.075, 0.0075, 0.00075, 0.000075, 0)),
+        (20, 0.2, (0.7 / 0.2, 2, 0.65, 0.075, 0.0075, 0.00075, 0.000075, 0)),
+        (4, None, (0.65, 0.075, 0.0075, 0.00075, 0.000075, 0)),
+    ],
+)
+def test_near_wall_mesh(width, T, distances):
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(width / 2, (0.01,)))
+    mesh = hp.Mesh.near_wall(channel, order=10, nx=13, T=T)
+    upper = 1 - 2 * np.array(distances) / width
+    np.testing.assert_array_equal(mesh.transverse_breaks, np.r_[-upper[::-1], 0, upper])
+    assert mesh.transverse_orders == (10,) * (2 * len(distances))
+    assert mesh.radial_orders == (18, 10, 10, 10, 10)
+    assert mesh.radial_breaks == (0, 0.9, 0.99, 0.999, 0.9999, 1)
+    grid = mesh.grid(channel)
+    assert grid.half and len(grid.x) == 13
+
+
+def test_near_wall_moving_centerline():
+    channel = hp.Channel(2 * pi, hp.Wall(-2), hp.Wall(2, (0.1,)))
+    assert not hp.Mesh.near_wall(channel, order=6, nx=7).grid(channel).half
+    with pytest.raises(ValueError, match="temperature"):
+        hp.Mesh.near_wall(channel, order=6, nx=7, T=0)
+
+
+@pytest.fixture(scope="module")
+def charged_background():
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25))
+    mesh = hp.Mesh((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), 5)
+    return hp.solve_background(channel, T=np.float64(0.5), mu=np.float64(0.2), mesh=mesh)
+
+
+def test_public_checkpoint_and_rejection(tmp_path, charged_background):
+    background = charged_background
+    assert background.converged and background.accepted
+    assert background.diagnostics["physics_accepted"]
+    path = tmp_path / "flat.npz"
+    background.save(path)
+    restored = hp.load_background(path)
+    assert restored.diagnostics == background.diagnostics
+    np.testing.assert_array_equal(restored.history, background.history)
+    np.testing.assert_array_equal(restored.fields.bulk, background.fields.bulk)
+    restored.diagnostics["accepted_background"] = False
+    for solve in (hp.horizon_transport, hp.driven_current, hp.neutral_current, hp.charged_current):
+        with pytest.raises(ValueError, match="checks"):
+            solve(restored)
+
+
+def test_recycled_newton_matches_default(charged_background):
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25))
+    mesh = hp.Mesh((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), 5)
+    recycled = hp.solve_background(channel, T=0.5, mu=0.2, mesh=mesh, recycled=True)
+    assert recycled.accepted
+    np.testing.assert_allclose(recycled.fields.bulk, charged_background.fields.bulk, atol=1e-8)
+
+
+def test_flux_normalization(charged_background):
+    response = hp.horizon_transport(charged_background, nx=5, ny=8)
+    horizon = response.horizon
+    weights = horizon.grid.integration_weights
+    velocity_profile, electric_profile = response.profiles
+    assert velocity_profile is response.profiles.unit_velocity_flux
+    assert electric_profile is response.profiles.unit_electric_flux
+    p = charged_background.parameters
+    for (vx, jx), heat, current in ((velocity_profile, 2 * pi, 0), (electric_profile, 0, 1)):
+        heat_flux = (2 * pi * p.T / p.kappa2 * horizon.root * vx) @ weights
+        electric_flux = (horizon.root * jx + horizon.density * vx) @ weights
+        np.testing.assert_allclose(heat_flux, heat, atol=1e-12)
+        np.testing.assert_allclose(electric_flux, current, atol=1e-12)
+
+
+def test_driven_current(charged_background):
+    assert hp.fixed_current is hp.driven_current
+    grid = dict(longitudinal_points=5, transverse_intervals=8, inverse_slip=1)
+    flow = hp.driven_current(charged_background, drive=0.5, **grid)
+    assert flow.info == 0
+    assert flow.residual_norm <= flow.tolerance
+    assert flow.power_mismatch < 1e-8
+    reverse = hp.driven_current(charged_background, drive=-1, **grid)
+    np.testing.assert_allclose(reverse.current, -2 * flow.current, atol=1e-12)
+    with pytest.raises(ValueError, match="driven_current"):
+        hp.neutral_current(charged_background)
+
+
+def test_charged_boundary_current():
+    checkpoint = Path(__file__).resolve().parents[1] / "examples/data/wall-slice.npz"
+    background = hp.load_background(checkpoint)
+    resolution = dict(longitudinal_points=17, transverse_intervals=24)
+    coarse = hp.charged_current(background, radial_intervals=12, **resolution)
+    flow = hp.charged_current(background, radial_intervals=20, **resolution)
+    reverse = hp.charged_current(background, drive=-0.5, radial_intervals=20, **resolution)
+    assert coarse.converged and flow.converged and reverse.converged
+    np.testing.assert_allclose(flow.cartesian_current, coarse.cartesian_current, atol=0.02)
+    np.testing.assert_allclose(flow.cartesian_heat_current, coarse.cartesian_heat_current, atol=0.1)
+    np.testing.assert_allclose(reverse.cartesian_current, -0.5 * flow.cartesian_current, atol=1e-8)
+    np.testing.assert_allclose(
+        reverse.cartesian_heat_current, -0.5 * flow.cartesian_heat_current, atol=1e-8
+    )
+    for boundary, sections, horizon in (
+        (flow.boundary_current, flow.section_current, flow.horizon.current),
+        (flow.boundary_heat_current, flow.section_heat_current, flow.horizon.heat_current),
+    ):
+        horizon_flux = horizon[0] @ flow.horizon.grid.integration_weights
+        np.testing.assert_allclose(sections, horizon_flux.mean(), rtol=1e-10)
+        np.testing.assert_allclose(boundary[1, :, [0, -1]], 0, atol=1e-9)
+    assert np.max(abs(flow.charge_stream[-1] - flow.charge_stream[0])) > 1
+    assert np.max(abs(flow.heat_stream[-1] - flow.heat_stream[0])) > 1
+
+
+def test_neutral_ripple():
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25, cosines=(0.00125,)))
+    background = hp.solve_background(channel, T=0.5)
+    flow = hp.neutral_current(background, transverse_intervals=48, atol=1e-8)
+    assert flow.converged
+    np.testing.assert_allclose(flow.section_current[-1], 2.49999816, rtol=1e-8)
+    with pytest.raises(ValueError, match="neutral_current"):
+        hp.driven_current(background)
+    with pytest.raises(ValueError, match="neutral_current"):
+        hp.charged_current(background)
+    dilute = hp.solve_background(channel, T=0.5, mu=1e-7, seed=background)
+    charged = hp.charged_current(dilute, transverse_intervals=48, atol=1e-8)
+    assert charged.converged
+    np.testing.assert_allclose(charged.cartesian_current, flow.cartesian_current, atol=2e-8)

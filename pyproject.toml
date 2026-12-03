@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "holograpy"
+dynamic = ["version"]
+description = "Holographic backgrounds and transport in curved channels"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jack H. Farrell" }]
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.2", "numba>=0.61", "scipy>=1.15"]
+keywords = ["holography", "AdS/CFT", "hydrodynamics", "electron fluids", "spectral methods"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.urls]
+Homepage = "https://github.com/jackhfarrell/holograpy"
+Documentation = "https://github.com/jackhfarrell/holograpy/blob/main/docs/README.md"
+Source = "https://github.com/jackhfarrell/holograpy"
+Paper = "https://arxiv.org/abs/2612.02626"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[tool.hatch.version]
+path = "src/holograpy/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "docs", "examples", "README.md", "CHANGELOG.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]

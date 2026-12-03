@@ -1,0 +1,39 @@
+# Editors and local settings
+.vscode/
+.idea/
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Python environments, caches and test output
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.cache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.coverage
+.coverage.*
+htmlcov/
+*.nbc
+*.nbi
+
+# Packaging and native builds
+build/
+dist/
+vendor/
+*.egg-info/
+*.whl
+*.o
+*.so
+*.dylib
+
+# Local calculations
+runs/
+/results/
+/*.npz
+*.log
