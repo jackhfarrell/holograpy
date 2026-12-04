@@ -1,0 +1,27 @@
+site_name: holograpy documentation
+site_description: Holographic backgrounds and transport in curved channels
+site_url: https://jackhfarrell.com/holograpy/
+repo_url: https://github.com/jackhfarrell/holograpy
+edit_uri: edit/main/docs/
+site_dir: build/docs
+
+theme:
+  name: readthedocs
+  logo: img/logo.png
+  highlightjs: false
+
+nav:
+  - Guide: README.md
+  - Quick start: quick-start.md
+  - API reference: api.md
+  - Bulk metric in a rippled channel: img/bulk-metric.md
+  - Electric current at a rippled wall: img/wall-slice.md
+
+markdown_extensions:
+  - jetblack_markdown.latex2mathml
+
+extra_css:
+  - css/docs.css
+
+hooks:
+  - scripts/docs.py

@@ -1,0 +1,113 @@
+:root {
+  color-scheme: dark;
+  --page: #161b22;
+  --sidebar: #10151b;
+  --panel: #202832;
+  --selected: #2d3948;
+  --border: #3b4858;
+  --text: #e4eaf1;
+  --muted: #b3bfcd;
+  --link: #86c8ff;
+}
+
+body.wy-body-for-nav,
+.wy-nav-content-wrap,
+.wy-nav-content {
+  background: var(--page);
+  color: var(--text);
+}
+
+.wy-nav-content {
+  max-width: 60rem;
+}
+
+.wy-nav-side,
+.wy-nav-top,
+.wy-side-nav-search,
+.rst-versions .rst-current-version {
+  background: var(--sidebar);
+}
+
+.wy-side-nav-search > a img.logo {
+  max-width: 12rem;
+  filter: brightness(1.5);
+}
+
+.wy-menu-vertical li.current {
+  background: var(--panel);
+}
+
+.wy-nav-side .wy-menu-vertical li.current a {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.wy-nav-side .wy-menu-vertical li.current > a.current,
+.wy-nav-side .wy-menu-vertical li a:hover,
+.wy-nav-side .wy-menu-vertical li.current a:hover {
+  background: var(--selected);
+  color: var(--text);
+}
+
+.wy-nav-side .wy-menu-vertical li a button.toctree-expand {
+  color: inherit;
+}
+
+.rst-content a,
+.rst-content a:visited {
+  color: var(--link);
+}
+
+.rst-content a:hover {
+  text-decoration: underline;
+}
+
+.wy-side-nav-search input[type=text],
+form input.search-query,
+.rst-content code,
+.rst-content pre code {
+  background: var(--panel);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.rst-content pre,
+.rst-content hr,
+.search-results article {
+  border-color: var(--border);
+}
+
+.rst-content table.docutils thead {
+  color: var(--text);
+}
+
+.rst-content table.docutils:not(.field-list) tr:nth-child(odd) td {
+  background: var(--panel);
+}
+
+.rst-content table.docutils :is(th, td) {
+  border-color: var(--border) !important;
+  white-space: normal;
+  vertical-align: top;
+}
+
+.rst-content .btn-neutral {
+  background: var(--panel) !important;
+  color: var(--text) !important;
+  border-color: var(--border);
+}
+
+.rst-content .btn-neutral:hover {
+  background: var(--selected) !important;
+}
+
+footer,
+input::placeholder {
+  color: var(--muted);
+}
+
+:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}

@@ -26,7 +26,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/jackhfarrell/holograpy"
-Documentation = "https://github.com/jackhfarrell/holograpy/blob/main/docs/README.md"
+Documentation = "https://jackhfarrell.com/holograpy/"
 Source = "https://github.com/jackhfarrell/holograpy"
 Paper = "https://arxiv.org/abs/2612.02626"
 

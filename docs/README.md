@@ -1,6 +1,6 @@
 # holograpy documentation
 
-These notes pick up from the [quick start](../README.md#quick-start), which solves a neutral channel and saves it to `ripple.npz`. The [API reference](api.md) lists every argument and output.
+These notes pick up from the [quick start](quick-start.md), which solves a neutral channel and saves it to `ripple.npz`. The [API reference](api.md) lists every argument and output.
 
 ## Channels and walls
 
@@ -55,7 +55,7 @@ flow = hp.driven_current(charged, drive=1.0, longitudinal_points=25, transverse_
 assert flow.info == 0
 ```
 
-`flow.current` and `flow.heat_current` are the electric and heat current densities in mapped horizon coordinates. The [figure script](../examples/plot_wall_slice.py) converts them to Cartesian components. Their integrals across the channel do not change with radius, so integrating them gives the DC fluxes at the boundary.
+`flow.current` and `flow.heat_current` are the electric and heat current densities in mapped horizon coordinates. The [figure script](https://github.com/jackhfarrell/holograpy/blob/main/examples/plot_wall_slice.py) converts them to Cartesian components. Their integrals across the channel do not change with radius, so integrating them gives the DC fluxes at the boundary.
 
 ### Currents at the boundary
 

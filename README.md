@@ -1,27 +1,29 @@
 <h1 align="center"><img src="docs/img/logo.png" alt="holograpy" width="280"></h1>
 
 <p align="center">
-  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-0366d6" alt="Documentation"></a>
+  <a href="https://jackhfarrell.com/holograpy/"><img src="https://img.shields.io/badge/docs-latest-blue" alt="Documentation"></a>
 </p>
 
-holograpy solves the Einstein–Maxwell equations in $3+1$ dimensions for a periodic channel of finite width. From the equilibrium it computes the electric and heat currents, both on the horizon and at the boundary.
+holograpy solves the Einstein–Maxwell equations in $3+1$ spacetime dimensions for a periodic channel of finite width. From the equilibrium it computes the electric and heat currents, both on the horizon and at the boundary. It is meant for studying strongly-coupled electro fluids described by holographic duality.
 
 <p align="center">
-  <a href="docs/img/wall-slice.pdf"><img src="docs/img/wall-slice.png" alt="Electric current bends along the upper wall of the channel."></a>
+  <a href="docs/img/bulk-metric.pdf"><img src="docs/img/bulk-metric.png" alt="Translucent red and blue isosurfaces of the bulk metric spanning a narrow rippled channel, between the AdS boundary and the horizon."></a>
 </p>
 
-Horizon electric current near a nonuniform upper wall $y=w(x)$ at $\mu/T=5$. Color is the magnitude of the current in units of $I/W$, the total current over the mean channel width. Neighboring white streamlines are $I/48$ apart.
-[Figure details and plotting command](docs/img/wall-slice.md)
+The figure shows the bulk metric in a narrow rippled channel at $\mu/T=5$, and the translucent surfaces span the channel where $g_{tt}$ changes by $\pm 0.1\%$ relative to the planar brane. The inner surfaces mark $\pm 0.35\%$. The outlines mark the AdS boundary at $z=0$ and the horizon at $z=z_h$.
+[Figure details and plotting command](docs/img/bulk-metric.md)
 
 ## Quick start
 
-holograpy needs Python 3.12 or later. Install it from GitHub,
+holograpy needs Python 3.12 or later. It can be installed from github
 
 ```sh
 python3 -m pip install git+https://github.com/jackhfarrell/holograpy
 ```
 
-or run `python3 -m pip install .` in a clone. As a first solve, take a neutral channel at $T=0.5$ whose upper wall is $y = 1.25 + 0.00125\cos x$. The lower wall is its mirror image.
+or it can be installed locally with `python3 -m pip install .` from the root of a repo clone. 
+
+As a little example, we could take a neutral channel at $T=0.5$ whose upper wall is $y = 1.25 + 0.00125\cos x$. The lower wall is just its mirror image. The following code snippet computes the equilibrium metric and then the total boundary current at unit electric field:
 
 ```python
 from math import pi
@@ -41,11 +43,11 @@ assert flow.converged
 print(flow.section_current[-1].mean())
 ```
 
-The script prints the total boundary current at unit electric field, about 2.49999816. The Einstein residual on a finer check grid is in `background.diagnostics["dense"]["einstein_max"]`. The [documentation](docs/README.md) covers mesh refinement, continuation from a checkpoint, and the other transport solvers.
+The script prints the total boundary current at unit electric field, about 2.49999816. The Einstein residual on a finer check grid is in `background.diagnostics["dense"]["einstein_max"]`. The [documentation](https://jackhfarrell.com/holograpy/) covers mesh refinement, continuation from a checkpoint, and the other transport solvers.
 
 ## Citation
 
-If you use holograpy, please cite the [paper on arXiv](https://arxiv.org/abs/2612.02626).
+If you happen to find this package useful, it would be great if you cite the [paper on arXiv](https://arxiv.org/abs/2612.02626).
 
 ```bibtex
 @misc{farrell2026patterned,
@@ -58,7 +60,3 @@ If you use holograpy, please cite the [paper on arXiv](https://arxiv.org/abs/261
   url = {https://arxiv.org/abs/2612.02626}
 }
 ```
-
-## License
-
-MIT. See [LICENSE](LICENSE).
