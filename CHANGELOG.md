@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+- Add `Background.mean_charge_density()` to report the total conserved charge of an accepted background divided by its projected area.
+
 ## 0.1.0
 
 First release. It solves the same equations as the version used for arXiv:2612.02626 (commit `8f8962a`), and checkpoints written by that version load unchanged.

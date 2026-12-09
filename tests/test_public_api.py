@@ -63,7 +63,13 @@ def test_public_checkpoint_and_rejection(tmp_path, charged_background):
     assert restored.diagnostics == background.diagnostics
     np.testing.assert_array_equal(restored.history, background.history)
     np.testing.assert_array_equal(restored.fields.bulk, background.fields.bulk)
+    p = restored.parameters
+    assert restored.grid.half
+    rho = p.mu / (p.gF2 * hp.RNReference.from_parameters(p).zh)
+    assert restored.mean_charge_density() == pytest.approx(rho, rel=1e-12)
     restored.diagnostics["accepted_background"] = False
+    with pytest.raises(ValueError, match="checks"):
+        restored.mean_charge_density()
     for solve in (hp.horizon_transport, hp.driven_current, hp.neutral_current, hp.charged_current):
         with pytest.raises(ValueError, match="checks"):
             solve(restored)
@@ -133,6 +139,7 @@ def test_charged_boundary_current():
 def test_neutral_ripple():
     channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25, cosines=(0.00125,)))
     background = hp.solve_background(channel, T=0.5)
+    assert background.mean_charge_density() == 0.0
     flow = hp.neutral_current(background, transverse_intervals=48, atol=1e-8)
     assert flow.converged
     np.testing.assert_allclose(flow.section_current[-1], 2.49999816, rtol=1e-8)

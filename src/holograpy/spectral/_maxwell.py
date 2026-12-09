@@ -5,12 +5,14 @@ each wall and zero boundary F_xy fixes the radial dual flux, the only remaining 
 equation is the Bianchi identity.
 """
 
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import numpy as np
 from numba import njit
 from scipy.interpolate import barycentric_interpolate
 from scipy.sparse import lil_matrix
+from scipy.special import roots_legendre
 
 from ._periodic import _periodic_projection
 from ._stencils import _stencil_weights
@@ -386,6 +388,34 @@ def _transport_geometry(
     if hasattr(getattr(problem, "bulk_operator", None), "physical_fields"):
         transverse = problem.bulk_operator.physical_fields(target, transverse, rho=True)
     return target, np.ascontiguousarray(transverse)
+
+
+def _horizon_charge_flux(problem, grid, bulk):
+    """Return the radial electric flux density in the mapped horizon coordinates."""
+    p = problem.parameters
+    log_z, log_x, log_y, log_v = (bulk[index, 0] for index in (1, 2, 3, 7))
+    rho_ref = p.mu / (p.gF2 * problem.reference.zh)
+    return rho_ref * grid.h[:, None] * np.exp((log_x + log_y) / 2 + log_v - log_z)
+
+
+def _mean_charge_density(problem, fields):
+    if problem.parameters.mu == 0:
+        return 0.0
+
+    grid = problem.grid
+    edges = np.asarray(grid.channel.transverse_breaks) * (grid.width / 2)
+    midpoints = (edges[:-1] + edges[1:]) / 2
+    half_widths = np.diff(edges)[:, None] / 2
+    nodes, weights = roots_legendre(16)
+    y = (midpoints[:, None] + half_widths * nodes).ravel()
+    quadrature = (half_widths * weights).ravel()
+    sample = SimpleNamespace(
+        x=grid.x, Dx=grid.Dx, r=np.array([0.0]), y=y, logical_y=2 * y / grid.width
+    )
+    horizon, bulk = _transport_geometry(problem, fields, 1, 1, len(grid.x), target_grid=sample)
+    flux = _horizon_charge_flux(problem, horizon, bulk)
+    reflection_factor = 2 if grid.half else 1
+    return float((flux.mean(axis=0) @ quadrature) * reflection_factor / grid.width)
 
 
 def _coefficients(problem, grid, bulk):

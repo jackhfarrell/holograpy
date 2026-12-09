@@ -12,7 +12,7 @@ from numba import njit
 from scipy.fft import dct
 from scipy.interpolate import BarycentricInterpolator
 
-from ._maxwell import _scale_into, _transport_geometry
+from ._maxwell import _horizon_charge_flux, _scale_into, _transport_geometry
 from ._periodic import _periodic_projection
 from .grid import PeriodicGrid
 from .linalg import CGWorkspace, DenseLU, RealFourier, cg_into
@@ -133,7 +133,7 @@ class HorizonStokes:
         self.size = self.stream_size + self.interior_size
         self.linear = (basis.y + g.width / 2) / g.width
         self.weights = g.length / len(g.x) * g.integration_weights[None, :]
-        lZ, lX, lY, B, lV = (bulk[i, 0] for i in (1, 2, 3, 6, 7))
+        lX, lY, B = (bulk[i, 0] for i in (2, 3, 6))
         X, Y = np.exp(lX), np.exp(lY)
         h = g.h[:, None]
         c = g.dh[:, None] * g.y[None, :] + B
@@ -145,7 +145,7 @@ class HorizonStokes:
         self.metric[..., 1, 1] = conformal * Y * h**2
         self.inverse = np.linalg.inv(self.metric)
         self.root = conformal * h * np.sqrt(X * Y)
-        self.density = p.mu / (p.gF2 * problem.reference.zh) * h * np.sqrt(X * Y) * np.exp(lV - lZ)
+        self.density = _horizon_charge_flux(problem, g, bulk)
         first = np.empty((2, *self.metric.shape))
         for a in range(2):
             for b in range(2):

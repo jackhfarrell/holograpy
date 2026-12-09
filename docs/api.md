@@ -36,6 +36,7 @@ The solver stops when the largest residual falls below `tolerance` or after `max
 | `wall_scalar(side)` | The wall scalar on the lower (`side=0`) or upper (`side=-1`) wall: its horizon gradient, junction stress, and residual. |
 | `save(path)`, `hp.load_background(path)` | Write or read the fields, diagnostics, and history as a NumPy checkpoint. |
 | `parameters`, `grid` | The `hp.Parameters` of the solve and the collocation grid. |
+| `mean_charge_density()` | The total conserved charge of the accepted background, divided by its projected area, which is the period times the mean channel width. |
 
 `hp.Parameters` holds the physical scales, and `hp.RNReference.from_parameters(parameters)` gives the planar Reissner–Nordström reference at the same `T` and `mu`.
 

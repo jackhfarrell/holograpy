@@ -7,6 +7,7 @@ import numpy as np
 
 from .geometry import Channel, Mesh
 from .spectral import background as archive
+from .spectral._maxwell import _mean_charge_density
 from .spectral.chunked_validation import diagnose_chunked
 from .spectral.equilibrium import ChannelProblem, Fields, solve_equilibrium
 from .spectral.grid import transfer_fields
@@ -48,6 +49,11 @@ class Background:
 
     def wall_scalar(self, side):
         return solve_wall(self.problem, self.fields, side)
+
+    def mean_charge_density(self) -> float:
+        """Return the conserved charge per projected area of an accepted background."""
+        self.require_accepted()
+        return _mean_charge_density(self.problem, self.fields)
 
     def audit(self):
         return diagnose_chunked(self.problem, self.fields, radial_rows=2)
