@@ -1,18 +1,47 @@
 import json
+from os import environ
 
 import numpy as np
 import pytest
 
 from holograpy.spectral._charged import ChargedStreamProblem
 from holograpy.spectral._maxwell import solve_neutral_boundary_current
+from holograpy.spectral._rn_assembly import assemble_bulk_polynomial
 from holograpy.spectral.background import load_background, save_background
 from holograpy.spectral.equilibrium import ChannelProblem, Fields
 from holograpy.spectral.grid import PeriodicGrid, make_grid
 from holograpy.spectral.parameters import Parameters
+from holograpy.spectral.preconditioning import RNPreconditioner, _same_block
 
 
 def small_grid(**geometry):
     return make_grid((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), nx=5, width=2, **geometry)
+
+
+@pytest.mark.skipif(
+    not environ.get("HOLOGRAPY_CPP_RN_ASSEMBLY"), reason="requires a built C++ assembly library"
+)
+@pytest.mark.parametrize(("half", "coupled", "mu"), [(True, False, 0.2), (False, True, 0.0)])
+def test_cpp_rn_assembly_matches_python(half, coupled, mu):
+    grid = small_grid(half=half)
+    params = Parameters(T=0.5, W=grid.width, mu=mu)
+    problem = ChannelProblem(grid, params, linearization=False)
+    preconditioner = RNPreconditioner(problem, coupled=coupled, spectral=not half)
+    fields = [[coupled or _same_block(eq, field) for field in range(8)] for eq in range(8)]
+    bulk_matrices = assemble_bulk_polynomial(
+        environ["HOLOGRAPY_CPP_RN_ASSEMBLY"],
+        preconditioner.coefficients[0],
+        preconditioner.radial_stencils,
+        preconditioner.transverse_stencils,
+        fields,
+    )
+    for power, bulk in enumerate(bulk_matrices):
+        assert bulk is not None
+        native = preconditioner.polynomial[power]
+        reference = preconditioner.differential_operator(0, power=power)
+        np.testing.assert_array_equal(native.indptr, reference.indptr)
+        np.testing.assert_array_equal(native.indices, reference.indices)
+        np.testing.assert_array_equal(native.data, reference.data)
 
 
 def test_background_keeps_width_and_centerline(tmp_path):

@@ -5,6 +5,7 @@ rows. Only the preconditioner uses the stencils. The Newton operator keeps the f
 derivatives. Repeated applications reuse the work arrays.
 """
 
+from os import environ
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -239,9 +240,26 @@ class RNPreconditioner:
         self.factor_nnz = 0
         self.factor_storage_bytes = 0
         self.incomplete_probe_defects = {}
-        polynomial = tuple(
-            self.differential_operator(0, coefficients, power=k).tocsc() for k in range(3)
-        )
+        # The optional kernel builds bulk rows once at setup, while Python keeps the
+        # boundary and interface rows and handles custom or unsupported coefficients
+        library = environ.get("HOLOGRAPY_CPP_RN_ASSEMBLY")
+        if library and coefficient_data is None:
+            from ._rn_assembly import assemble_bulk_polynomial
+
+            fields = [[coupled or _same_block(eq, field) for field in range(8)] for eq in range(8)]
+            bulk_polynomial = assemble_bulk_polynomial(
+                library, coefficients[0], self.radial_stencils, self.transverse_stencils, fields
+            )
+            polynomial = tuple(
+                self.differential_operator(
+                    0, coefficients, power=k, bulk_matrix=bulk_matrix
+                ).tocsc()
+                for k, bulk_matrix in enumerate(bulk_polynomial)
+            )
+        else:
+            polynomial = tuple(
+                self.differential_operator(0, coefficients, power=k).tocsc() for k in range(3)
+            )
         self.polynomial = polynomial
         maximum = len(grid.x) // 2
         if mode_spacing is None:
@@ -398,11 +416,11 @@ class RNPreconditioner:
         """Override to restore the physical phase before transforming back."""
 
     def differential_operator(self, wave, coefficients=None, *, power=None, bulk_matrix=None):
-        """Assemble the strip operator at the given wave number with the local coefficients
-        held fixed.
+        """Assemble the strip operator at a given wave number with fixed local coefficients.
 
-        Supplying power selects a single power of the wave number, while bulk_matrix reuses
-        the bulk rows.
+        Supplying power selects A0, A1, or A2 in A(k) = A0 + ik A1 - k² A2,
+        while bulk_matrix supplies its bulk rows before boundary and interface rows replace
+        them. Without a bulk matrix, this method also assembles the bulk rows.
         """
         if coefficients is None:
             coefficients = self.coefficients

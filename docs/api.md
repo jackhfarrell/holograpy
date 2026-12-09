@@ -59,4 +59,19 @@ At neutrality, `hp.neutral_profile(wave, depth)` evaluates the independent maste
 
 ## Kernel cache
 
-holograpy compiles its kernels with Numba and caches them under the user cache directory, or under `NUMBA_CACHE_DIR` if that is set. The cache folder is named after `hp.KERNEL_SOURCE_DIGEST`, a SHA-256 hash of the package source, so editing any kernel invalidates the cache. The same digest can label results by the exact solver that produced them.
+holograpy compiles its kernels with Numba and caches them under the user cache directory, or under `NUMBA_CACHE_DIR` if that is set. The cache folder is named after `hp.KERNEL_SOURCE_DIGEST`, a SHA-256 hash of the package's Python and C++ sources, so editing either source changes the cache key. The digest can label results by their solver source, although it does not identify an independently built C++ library or its compiler flags.
+
+## Experimental C++ assembly
+
+To try C++ assembly of the Reissner–Nordström preconditioner's bulk matrix on macOS or Linux, build the shared library from the repository root with a C++17 compiler and set `HOLOGRAPY_CPP_RN_ASSEMBLY` before running `hp.solve_background`.
+
+```sh
+mkdir -p build
+c++ -std=c++17 -O3 -ffp-contract=off -fPIC -shared \
+    src/holograpy/spectral/_rn_assembly.cpp -o build/rn_assembly.so
+export HOLOGRAPY_CPP_RN_ASSEMBLY="$PWD/build/rn_assembly.so"
+```
+
+During preconditioner setup, the library builds the real bulk coefficients $A_0$, $A_1$, and $A_2$ of the Fourier strip matrix $A(k) = A_0 + ikA_1 - k^2A_2$, after which Python supplies the boundary and patch interface rows and the usual sparse factorization proceeds. This targets the one-time setup for each background solve, while subsequent preconditioner applications use the resulting factors.
+
+Python assembly remains the default, and it also handles custom coefficient data or clean RN coefficients and stencil weights that the kernel cannot use. The library is loaded from the specified path, so a missing library or symbol raises an error, and the library must be rebuilt after C++ source changes. To time a complete solve through its acceptance checks, use the charged narrow-channel equilibrium from `examples/plot_bulk_metric.py` before sampling or plotting the metric.
