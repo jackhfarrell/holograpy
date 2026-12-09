@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+build_dir="$repo_dir/build"
+library="$build_dir/rn_assembly.so"
+mkdir -p "$build_dir"
+
+scratch=$(mktemp -d "$build_dir/.rn-assembly.XXXXXX")
+trap 'rm -f "$scratch/rn_assembly.so"; rmdir "$scratch"' EXIT
+"${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -fPIC -shared \
+    "$repo_dir/src/holograpy/spectral/_rn_assembly.cpp" -o "$scratch/rn_assembly.so"
+mv -f "$scratch/rn_assembly.so" "$library"
+rmdir "$scratch"
+trap - EXIT
+
+printf 'Built %s\n' "$library" >&2
+if [ "$#" -gt 0 ]; then
+    export HOLOGRAPY_CPP_RN_ASSEMBLY="$library"
+    exec "$@"
+fi

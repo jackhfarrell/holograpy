@@ -63,14 +63,19 @@ holograpy compiles its kernels with Numba and caches them under the user cache d
 
 ## Experimental C++ assembly
 
-To try C++ assembly of the Reissner–Nordström preconditioner's bulk matrix on macOS or Linux, build the shared library from the repository root with a C++17 compiler and set `HOLOGRAPY_CPP_RN_ASSEMBLY` before running `hp.solve_background`.
+Run `./scripts/build-native` from the repository root to build the experimental C++ assembly library on macOS or Linux. The script uses `c++` by default, and `CXX` can select another C++17 compiler.
 
 ```sh
-mkdir -p build
-c++ -std=c++17 -O3 -ffp-contract=off -fPIC -shared \
-    src/holograpy/spectral/_rn_assembly.cpp -o build/rn_assembly.so
-export HOLOGRAPY_CPP_RN_ASSEMBLY="$PWD/build/rn_assembly.so"
+./scripts/build-native
 ```
+
+Pass a command to the script to build and enable the library for that command in one step.
+
+```sh
+./scripts/build-native python examples/sinusoidal_channel.py
+```
+
+To reuse the built library across several runs in the same shell, set `HOLOGRAPY_CPP_RN_ASSEMBLY="$PWD/build/rn_assembly.so"` and export it before running `hp.solve_background`.
 
 During preconditioner setup, the library builds the real bulk coefficients $A_0$, $A_1$, and $A_2$ of the Fourier strip matrix $A(k) = A_0 + ikA_1 - k^2A_2$, after which Python supplies the boundary and patch interface rows and the usual sparse factorization proceeds. This targets the one-time setup for each background solve, while subsequent preconditioner applications use the resulting factors.
 
