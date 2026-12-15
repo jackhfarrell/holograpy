@@ -80,6 +80,7 @@ def test_recycled_newton_matches_default(charged_background):
     mesh = hp.Mesh((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), 5)
     recycled = hp.solve_background(channel, T=0.5, mu=0.2, mesh=mesh, recycled=True)
     assert recycled.accepted
+    assert recycled.history.shape == charged_background.history.shape == (0, 5)
     np.testing.assert_allclose(recycled.fields.bulk, charged_background.fields.bulk, atol=1e-8)
 
 
@@ -151,6 +152,40 @@ def test_neutral_ripple():
     charged = hp.charged_current(dilute, transverse_intervals=48, atol=1e-8)
     assert charged.converged
     np.testing.assert_allclose(charged.cartesian_current, flow.cartesian_current, atol=2e-8)
+
+
+@pytest.mark.parametrize("recycled, restart", [(False, 25), (False, 1), (True, 1)])
+def test_newton_step_history(recycled, restart):
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25, cosines=(0.00125,)))
+    mesh = hp.Mesh((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), 5)
+    steps = []
+
+    def record(iteration, maximum, iterations, damping, fields):
+        steps.append((iteration, maximum, iterations, damping, fields.bulk.copy()))
+
+    background = hp.solve_background(
+        channel,
+        T=0.5,
+        mesh=mesh,
+        recycled=recycled,
+        restart=restart,
+        cycles=1,
+        max_steps=1,
+        callback=record,
+    )
+    assert background.history.shape == (1, 5)
+    index, initial, iterations, _, damping = background.history[0]
+    final = background.diagnostics["root_residual"]
+    assert index == 0 and 0 < iterations <= restart
+    if restart == 1 and not recycled:
+        assert background.diagnostics["root_reason"] == "GMRES: iteration limit"
+        assert not steps and damping == 0 and final == initial
+        np.testing.assert_array_equal(background.fields.bulk, 0)
+    else:
+        assert background.diagnostics["root_reason"] == "maximum Newton steps"
+        assert len(steps) == 1 and damping > 0 and final < initial
+        assert steps[0][:4] == (index, final, iterations, damping)
+        np.testing.assert_array_equal(steps[0][4], background.fields.bulk)
 
 
 def test_charged_ripple_with_wall_scalar(tmp_path):

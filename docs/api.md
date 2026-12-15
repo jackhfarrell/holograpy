@@ -26,7 +26,11 @@ Returns a `Background`. `T>0`, `mu`, and `kw` are inverse lengths. `L` is the Ad
 
 `seed` is an earlier `Background` or the path to its checkpoint. Its mesh must have the same mean width and the same half- or full-strip layout. If the period changes, the new mesh must keep or split the patches of the old one.
 
-The solver stops when the largest residual falls below `tolerance` or after `max_steps` Newton steps. Each linear solve uses at most `cycles` GMRES cycles of `restart` directions. `recycled=True` selects the solver with a recycled preconditioner, and `callback`, if given, runs after each accepted Newton step.
+Newton converges when the largest absolute assembled residual is at most `tolerance`, including at the initial fields or on the last of `max_steps` steps. Each linear solve uses at most `cycles` GMRES cycles of `restart` directions. With `recycled=True`, the solver retains Krylov directions between cycles and can try an inexact correction when it reaches the cycle limit.
+
+Each row of `history` records the zero-based step index, the maximum absolute residual **before** the step, the total GMRES iterations across cycles, the final linear residual in the L2 norm, and the accepted damping factor. A failed attempt has zero damping. If no step was attempted, the array has shape `(0, 5)`.
+
+After each accepted step, `callback(iteration, maximum, iterations, damping, fields)` receives the maximum absolute residual **after** the step and the corresponding fields. The solver updates the fields in place, so copy `fields.bulk` if you need a snapshot.
 
 | Attribute or method | Meaning |
 | --- | --- |

@@ -13,6 +13,7 @@ from numba import njit
 
 from ._bulk import DisplacementBulk
 from .batched_bulk import BatchedDisplacementBulk
+from .linalg import GMRESWorkspace, _norm, gmres_into
 from .parameters import Parameters
 
 
@@ -114,31 +115,13 @@ class ChannelProblem:
 
 def solve_equilibrium(problem, fields, *, tolerance, max_steps, restart, cycles, callback):
     """Backtrack on the L2 residual and stop on the largest assembled defect."""
-    from .linalg import GMRESWorkspace, gmres_into
     from .preconditioning import RNPreconditioner
 
-    vector = fields.bulk.reshape(-1)
-    residual = np.empty(problem.size)
-    trial_residual = np.empty(problem.size)
-    rhs = np.empty(problem.size)
-    correction = np.empty(problem.size)
-    trial = np.empty(problem.size)
-    history = np.empty((max_steps, 5))
     restart = min(restart, problem.size)
     krylov = GMRESWorkspace.allocate(problem.size, restart)
     inverse = RNPreconditioner(problem)
-    reason, count = "maximum Newton steps", 0
-    problem.residual_into(vector, residual)
-    for iteration in range(max_steps + 1):
-        maximum = _max_abs(residual)
-        if maximum <= tolerance:
-            reason = "assembled tolerance"
-            break
-        if iteration == max_steps:
-            break
-        problem.set_linearization(vector)
-        np.negative(residual, out=rhs)
-        correction.fill(0)
+
+    def solve_linear(rhs, correction, maximum, merit, iteration):
         result = gmres_into(
             problem.jvp_into,
             rhs,
@@ -149,36 +132,86 @@ def solve_equilibrium(problem, fields, *, tolerance, max_steps, restart, cycles,
             atol=0.01 * tolerance,
             maxiter=cycles * restart,
         )
-        if not result.converged:
-            reason = "Krylov stagnation"
-            history[count] = iteration, maximum, result.iterations, result.residual_norm, 0.0
-            count += 1
+        failure = None if result.converged else result.reason
+        return result.iterations, result.residual_norm, failure
+
+    return _newton(problem, fields, solve_linear, tolerance, max_steps, callback, max_trials=14)
+
+
+def _newton(
+    problem,
+    fields,
+    solve_linear,
+    tolerance,
+    max_steps,
+    callback,
+    *,
+    max_trials,
+    check_stagnation=False,
+):
+    vector = fields.bulk.reshape(-1)
+    residual = problem.residual(fields)
+    correction = np.empty_like(vector)
+    trial = np.empty_like(vector)
+    history = []
+    merits = []
+    maximum = _max_abs(residual)
+    merit = _norm(residual)
+    while True:
+        iteration = len(history)
+        if not isfinite(merit):
+            reason = "nonfinite Newton residual"
             break
-        # Accept a Newton step only if it reduces the nonlinear residual in L2
+        if maximum <= tolerance:
+            reason = "assembled tolerance"
+            break
+        if len(merits) >= 4 and merit > (1 - 1e-4) * merits[-4]:
+            reason = "Newton merit stagnated across three accepted steps"
+            break
+        if iteration >= max_steps:
+            reason = "maximum Newton steps"
+            break
+
+        problem.set_linearization(vector)
+        rhs = np.negative(residual, out=residual)
+        correction.fill(0)
+        iterations, linear_norm, failure = solve_linear(rhs, correction, maximum, merit, iteration)
+        history.append([iteration, maximum, iterations, linear_norm, 0.0])
+        if not isfinite(_max_abs(correction)):
+            reason = "nonfinite linear correction"
+            break
+        if failure:
+            reason = f"GMRES: {failure}"
+            break
+
         damping = 1.0
-        merit = _l2_norm(residual)
-        accepted = False
-        for _ in range(14):
+        for _ in range(max_trials):
             _trial_into(vector, correction, damping, trial)
-            problem.residual_into(trial, trial_residual)
-            trial_norm = _max_abs(trial_residual)
-            trial_merit = _l2_norm(trial_residual)
-            if isfinite(trial_norm) and trial_merit <= (1 - 1e-4 * damping) * merit:
-                np.copyto(vector, trial)
-                np.copyto(residual, trial_residual)
-                accepted = True
+            try:
+                problem.residual_into(trial, residual)
+                trial_merit = _norm(residual)
+            except (ZeroDivisionError, OverflowError, np.linalg.LinAlgError):
+                trial_merit = np.inf
+            if trial_merit <= (1 - 1e-4 * damping) * merit:
                 break
             damping *= 0.5
-        history[count] = iteration, maximum, result.iterations, result.residual_norm, damping
-        count += 1
-        if callback:
-            callback(iteration, maximum, result.iterations, damping, fields)
-        if not accepted:
+        else:
             reason = "Newton line search stalled"
             break
-    maximum = _max_abs(residual)
+
+        np.copyto(vector, trial)
+        merit = trial_merit
+        maximum = _max_abs(residual)
+        history[-1][-1] = damping
+        if callback is not None:
+            callback(iteration, maximum, iterations, damping, fields)
+        if check_stagnation:
+            merits.append(merit)
+
     problem.set_linearization(vector)
-    return EquilibriumResult(fields, maximum <= tolerance, reason, maximum, history[:count].copy())
+    return EquilibriumResult(
+        fields, maximum <= tolerance, reason, maximum, np.asarray(history).reshape(-1, 5)
+    )
 
 
 @njit(cache=True)
@@ -256,11 +289,3 @@ def _match_into(
                         for q in range(ny):
                             value += transverse_face[ix, q] * W[iy, q]
                         rows[field, target, ix, iy] = scale * value
-
-
-@njit(cache=True)
-def _l2_norm(values):
-    total = 0.0
-    for value in values:
-        total += value * value
-    return np.sqrt(total)
