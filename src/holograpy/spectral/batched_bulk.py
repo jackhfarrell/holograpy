@@ -25,7 +25,6 @@ def _panel_grid(grid, selected):
     for index in (0, 2, 3):
         matrices[index] = np.ascontiguousarray(matrices[index][selected, selected])
     local.real_matrices = tuple(matrices)
-    local.complex_matrices = tuple(np.asarray(m, dtype=complex) for m in matrices)
     return local
 
 
@@ -40,44 +39,16 @@ def _workspace_view(work, count):
 
 
 class BatchedDisplacementBulk:
-    """Evaluate one modal patch at a time using shared derivative buffers.
+    """Evaluate one modal patch at a time using shared derivative buffers."""
 
-    This needs a streaming modal grid and real split Jacobian products, and the frozen state
-    must stay unchanged until the next freeze call.
-    """
-
-    def __init__(
-        self,
-        grid,
-        parameters,
-        *,
-        linearization=True,
-        harmonic_jvp=True,
-        streaming=True,
-        split_jvp=True,
-    ):
-        if not streaming or (linearization and not split_jvp):
-            raise ValueError("Batched jets require streaming real/split operators")
-        if not hasattr(grid, "radial_bounds"):
-            raise ValueError("Batched jets require independent radial modal panels")
-        self.grid, self.parameters = grid, parameters
+    def __init__(self, grid, parameters):
         self.reference = RNReference.from_parameters(parameters)
         self.current = None
         selections = [slice(int(a), int(b)) for a, b in np.unique(grid.radial_bounds, axis=0)]
         largest = max(selections, key=lambda s: s.stop - s.start)
         template = _panel_grid(grid, largest)
-        shape = (len(template.r) - 1, len(grid.x), len(grid.y))
-        real = MetricWorkspace.workspace(template, shape, streaming=True)
-        direction = (
-            MetricWorkspace.workspace(template, shape, complex, streaming=True, field_dtype=float)
-            if linearization
-            else None
-        )
-        self.jet_storage_bytes = sum(
-            w.nodal.nbytes + w.derivative_values.nbytes + w.differentiation_scratch.nbytes
-            for w in (real, direction)
-            if w is not None
-        )
+        real = MetricWorkspace.workspace(template)
+        direction = MetricWorkspace.workspace(template, complex)
         self.panels = []
         for selected in selections:
             local = _panel_grid(grid, selected)
@@ -85,24 +56,17 @@ class BatchedDisplacementBulk:
             block = DisplacementBulk(
                 local,
                 parameters,
-                linearization=linearization,
-                harmonic_jvp=harmonic_jvp,
-                streaming=True,
-                split_jvp=split_jvp,
                 metric_workspaces=(
                     _workspace_view(real, count),
-                    _workspace_view(direction, count) if direction is not None else None,
+                    _workspace_view(direction, count),
                 ),
             )
             self.panels.append((selected, block))
 
     def residual_into(self, fields, rows):
         """Fill the equations a radial patch at a time."""
-        if np.iscomplexobj(fields):
-            raise ValueError("Batched residuals require real fields. Use the split JVP")
         for selected, block in self.panels:
             block.residual_into(fields[:, selected], rows[:, selected])
-        return rows
 
     def freeze_linearization(self, fields):
         """Hold a real field state for later Jacobian products."""
@@ -115,4 +79,3 @@ class BatchedDisplacementBulk:
         for selected, block in self.panels:
             block.freeze_linearization(self.current[:, selected])
             block.linearized_residual_into(direction[:, selected], rows[:, selected])
-        return rows

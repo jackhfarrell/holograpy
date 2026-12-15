@@ -1,8 +1,7 @@
 """Periodic channel grid in (r,x,y).
 
-The horizon is r=0 and the AdS boundary is r=1. Logical y ranges from -width/2 to width/2 in
-the ungraded strip, and the wall map gives the physical position Y=center(x)+h(x)*y, while
-cubic grading puts more points near the walls.
+The horizon is r=0 and the AdS boundary is r=1. The wall map gives the physical
+position Y=center(x)+h(x)*y for -width/2 <= y <= width/2.
 """
 
 from dataclasses import dataclass, replace
@@ -53,129 +52,54 @@ class PeriodicGrid:
     interior: slice
     horizon_weights: np.ndarray
     logical_y: np.ndarray
-    wall_grading: float
+    wall_grading: float = 0.0
 
     @classmethod
-    def periodic(
-        cls,
-        radial_intervals,
-        longitudinal_points,
-        transverse_intervals,
-        length,
-        width,
-        h=None,
-        wall_grading=0.0,
-        radial_sampling="lobatto",
-    ):
-        """Build a periodic Fourier grid in x with mapped Chebyshev points across the strip.
-
-        The width is the full reference width, and the optional h(x) is a positive width
-        factor for curved walls. Setting wall_grading clusters points near the walls.
-        The Lobatto grid includes the horizon. The even-radau grid extrapolates to it from
-        nodes in r².
-        """
-        if longitudinal_points % 2 != 1 or longitudinal_points < 3:
-            raise ValueError("longitudinal_points must be odd and at least 3")
-        if length <= 0 or width <= 0:
-            raise ValueError("length and width must be positive")
-        if not 0 <= wall_grading < 0.5:
-            raise ValueError("wall_grading must lie in [0, 0.5)")
+    def periodic(cls, radial_intervals, longitudinal_points, transverse_intervals, length, width):
+        """Build the Lobatto grid for transport, including the horizon and both walls."""
+        x, Dx = _fourier_axis(longitudinal_points, length, width)
         base = ChannelGrid.chebyshev(radial_intervals, transverse_intervals, width)
-        if radial_sampling == "lobatto":
-            r, Dr = base.r, base.Dr
-            Drr = Dr @ Dr
-            interior = slice(1, -1)
-            horizon_weights = np.zeros(len(r))
-            horizon_weights[0] = 1
-        elif radial_sampling == "even-radau":
-            count = radial_intervals + 1
-            angles = 2 * np.pi * np.arange(count - 1, -1, -1) / (2 * count - 1)
-            rho = (1 + np.cos(angles)) / 2
-            rho[-1] = 1
-            Drho, barycentric = _radau_derivative(rho)
-            r = np.sqrt(rho)
-            Dr = 2 * r[:, None] * Drho
-            Drr = 2 * Drho + 4 * rho[:, None] * (Drho @ Drho)
-            interior = slice(None, -1)
-            horizon_weights = barycentric / -rho
-            horizon_weights /= np.sum(horizon_weights)
-        else:
-            raise ValueError("radial_sampling must be 'lobatto' or 'even-radau'")
+        horizon = np.zeros(len(base.r))
+        horizon[0] = 1
         eta = 2 * base.y / width
-        grading = float(wall_grading)
-        y = width / 2 * ((1 + grading) * eta - grading * eta**3)
-        jacobian = 1 + grading - 3 * grading * eta**2
-        jacobian_first = -12 * grading * eta / width
-        Dy = base.Dy / jacobian[:, None]
-        Dyy = (base.Dy @ base.Dy) / jacobian[:, None] ** 2
-        Dyy -= (jacobian_first / jacobian**3)[:, None] * base.Dy
-        integration_weights = _transverse_weights(base.y, grading)
-        n = longitudinal_points
-        x = length * (np.arange(n) - n // 2) / n
-        offset = np.arange(n)[:, None] - np.arange(n)[None, :]
-        phase = np.pi * offset / n
-        np.fill_diagonal(phase, 1)
-        sign = np.where(offset % 2 == 0, 1.0, -1.0)
-        Dx = (np.pi / length) * sign / np.sin(phase)
-        np.fill_diagonal(Dx, 0)
-        if h is None:
-            profile = np.ones_like(x)
-        else:
-            profile = np.asarray(h(x), dtype=float)
-        if profile.shape != x.shape or np.any(profile <= 0):
-            raise ValueError("h(x) must return positive values on the periodic grid")
         return cls(
-            r,
-            x,
-            y,
-            Dr,
-            Drr,
-            Dx,
-            Dy,
-            Dyy,
-            profile,
-            Dx @ profile,
-            length,
-            width,
-            integration_weights,
-            radial_sampling,
-            interior,
-            horizon_weights,
-            eta,
-            grading,
+            r=base.r,
+            x=x,
+            y=width / 2 * eta,
+            Dr=base.Dr,
+            Drr=base.Dr @ base.Dr,
+            Dx=Dx,
+            Dy=base.Dy,
+            Dyy=base.Dy @ base.Dy,
+            h=np.ones_like(x),
+            dh=np.zeros_like(x),
+            length=length,
+            width=width,
+            integration_weights=_transverse_weights(base.y),
+            radial_sampling="lobatto",
+            interior=slice(1, -1),
+            horizon_weights=horizon,
+            logical_y=eta,
         )
 
-    def differentiate(self, values):
-        """Differentiate one scalar sampled as (len(r),len(x),len(y))."""
-        return self.differentiate_into(
-            values, ScalarDerivatives3D.workspace(values.shape, np.result_type(values, float))
-        )
 
-    def differentiate_into(self, values, out, *, scratch=None, nodal=None):
-        """Differentiate nodal values in (r, x, y) order and copy them to nodal if supplied."""
-        Dr, Dx, Dy = self.Dr, self.Dx, self.Dy
-        # Group the other axes into columns so BLAS can do the derivatives together
-        columns = values.reshape(len(self.r), -1)
-        np.matmul(Dr, columns, out=out.dr.reshape(len(self.r), -1))
-        np.matmul(Dx, values, out=out.dx)
-        np.matmul(values, Dy.T, out=out.dy)
-        np.matmul(self.Drr, columns, out=out.drr.reshape(len(self.r), -1))
-        np.matmul(Dx, out.dx, out=out.dxx)
-        np.matmul(values, self.Dyy.T, out=out.dyy)
-        np.matmul(Dx, out.dr, out=out.drx)
-        np.matmul(out.dr, Dy.T, out=out.dry)
-        np.matmul(out.dx, Dy.T, out=out.dxy)
-        if nodal is not None:
-            np.copyto(nodal, values)
-        return out
-
-    def horizon_values(self, values, axis=0):
-        """Evaluate the even radial interpolant at r=0 along the given axis."""
-        return np.tensordot(self.horizon_weights, values, axes=(0, axis))
+def _fourier_axis(n, length, width):
+    if n % 2 != 1 or n < 3:
+        raise ValueError("longitudinal_points must be odd and at least 3")
+    if length <= 0 or width <= 0:
+        raise ValueError("length and width must be positive")
+    x = length * (np.arange(n) - n // 2) / n
+    offset = np.arange(n)[:, None] - np.arange(n)[None, :]
+    phase = np.pi * offset / n
+    np.fill_diagonal(phase, 1)
+    sign = np.where(offset % 2 == 0, 1.0, -1.0)
+    Dx = (np.pi / length) * sign / np.sin(phase)
+    np.fill_diagonal(Dx, 0)
+    return x, Dx
 
 
-def _transverse_weights(nodes, wall_grading):
-    """Integrate the interpolant with the transverse Jacobian."""
+def _transverse_weights(nodes):
+    """Integrate the Chebyshev interpolant across one transverse patch."""
     count = len(nodes)
     width = nodes[-1] - nodes[0]
     scaled = 2 * (nodes - nodes[0]) / width - 1
@@ -184,46 +108,19 @@ def _transverse_weights(nodes, wall_grading):
     basis = np.cos(orders[:, None] * angles[None, :])
     moments = np.zeros(count)
     moments[0::2] = width / (1 - orders[0::2] ** 2)
-    if wall_grading:
-        # The Jacobian is 1+a-3a*eta², so use eta²=(T2+1)/2 for its exact moments
-        shifted = np.zeros(count)
-        shifted[0] = width / 3
-        for k in range(1, count):
-            km = k - 2
-            kp = k + 2
-            shifted[k] = (
-                moments[k] / 2
-                + (width / (1 - km**2) if km % 2 == 0 else 0) / 4
-                + (width / (1 - kp**2) if kp % 2 == 0 else 0) / 4
-            )
-        moments = (1 + wall_grading) * moments - 3 * wall_grading * shifted
     return np.linalg.solve(basis, moments)
-
-
-def _radau_derivative(nodes):
-    """Differentiate polynomials on ascending rho nodes that exclude zero."""
-    differences = nodes[:, None] - nodes[None, :]
-    np.fill_diagonal(differences, 1)
-    log_weights = -np.log(np.abs(differences)).sum(axis=1)
-    signs = np.sign(differences).prod(axis=1)
-    weights = signs * np.exp(log_weights - np.max(log_weights))
-    derivative = weights[None, :] / weights[:, None] / differences
-    np.fill_diagonal(derivative, 0)
-    np.fill_diagonal(derivative, -derivative.sum(axis=1))
-    return derivative, weights
 
 
 class DomainGrid(PeriodicGrid):
     """Keep small corner modes in the patch coefficients so nodal roundoff cannot swamp them."""
 
     def prepare(self):
-        """Set up the real and complex contractions and interface indices."""
+        """Set up the modal contractions and interface indices."""
         m = self.channel.modal_matrices
         if m is None:
             raise ValueError("The maintained equilibrium grid uses modal domains")
         matrices = (m.Vr[1:, 1:], m.Vy, m.Dr[1:, 1:], m.Drr[1:, 1:], m.Dy, m.Dyy, self.Dx)
         self.real_matrices = tuple(np.ascontiguousarray(a) for a in matrices)
-        self.complex_matrices = tuple(np.ascontiguousarray(a, dtype=complex) for a in matrices)
         self.radial_interfaces = np.array(
             [
                 (a.stop - 2, b.start - 1)
@@ -244,9 +141,15 @@ class DomainGrid(PeriodicGrid):
 
     def evaluate(self, values):
         """Evaluate modal coefficients at the nodes."""
-        m = self.complex_matrices if np.iscomplexobj(values) else self.real_matrices
+        m = self.real_matrices
         temporary = m[0] @ values.reshape(len(self.r), -1)
         return temporary.reshape(values.shape) @ m[1].T
+
+    def differentiate(self, values):
+        """Differentiate one scalar field in the modal basis."""
+        return self.differentiate_into(
+            values, ScalarDerivatives3D.workspace(values.shape, np.result_type(values, float))
+        )
 
     def differentiate_into(self, values, out, *, scratch=None, nodal=None):
         """Evaluate a patch field and its derivatives, using scratch for the modal contractions."""
@@ -254,13 +157,10 @@ class DomainGrid(PeriodicGrid):
             scratch = np.empty_like(values)
         if nodal is None:
             nodal = np.empty_like(values)
-        V, W, R, RR, Y, YY, X = (
-            self.complex_matrices if np.iscomplexobj(values) else self.real_matrices
-        )
-        if getattr(self, "block_contractions", False):
+        V, W, R, RR, Y, YY, X = self.real_matrices
+        if self.block_contractions:
             from .modal_contract import radial_jets, transverse_jets
 
-            V, W, R, RR, Y, YY, X = self.real_matrices
             radial_jets(values, V, R, RR, self.radial_bounds, scratch, out.dx, out.dxx)
             transverse_jets(
                 scratch,
@@ -289,7 +189,7 @@ class DomainGrid(PeriodicGrid):
             np.matmul(scratch, Y.T, out=out.dry)
             np.matmul(RR, columns, out=work)
             np.matmul(scratch, W.T, out=out.drr)
-        fourier = getattr(self, "fourier_derivatives", None)
+        fourier = self.fourier_derivatives
         if fourier is not None and fourier.enabled:
             fourier.differentiate_into(nodal, out.dx, out.dxx)
             fourier.differentiate_into(out.dr, out.drx)
@@ -370,22 +270,32 @@ def make_grid(
             transverse_breaks=channel.transverse_breaks[middle:],
             transverse_intervals=channel.transverse_intervals[middle:],
         )
-    grid = DomainGrid.periodic(
-        8,
-        nx,
-        8,
-        length,
-        width,
-        radial_sampling="even-radau",
-        h=lambda x: channel_height_profile(x, length, width_cosines, width_sines),
-    )
-    grid.r, grid.Dr, grid.Drr = channel.r[1:], channel.Dr[1:, 1:], channel.Drr[1:, 1:]
-    grid.y, grid.Dy, grid.Dyy = channel.y, channel.Dy, channel.Dyy
-    grid.logical_y = 2 * channel.y / width
-    grid.horizon_weights = channel.horizon_weights
-    grid.integration_weights = np.zeros(len(grid.y))
+    x, Dx = _fourier_axis(nx, length, width)
+    h = channel_height_profile(x, length, width_cosines, width_sines)
+    if np.any(h <= 0):
+        raise ValueError("h(x) must return positive values on the periodic grid")
+    weights = np.empty(len(channel.y))
     for patch in channel.transverse_patches:
-        grid.integration_weights[patch] = _transverse_weights(grid.y[patch], 0)
+        weights[patch] = _transverse_weights(channel.y[patch])
+    grid = DomainGrid(
+        r=channel.r[1:],
+        x=x,
+        y=channel.y,
+        Dr=channel.Dr[1:, 1:],
+        Drr=channel.Drr[1:, 1:],
+        Dx=Dx,
+        Dy=channel.Dy,
+        Dyy=channel.Dyy,
+        h=h,
+        dh=Dx @ h,
+        length=length,
+        width=width,
+        integration_weights=weights,
+        radial_sampling="even-radau",
+        interior=slice(None, -1),
+        horizon_weights=channel.horizon_weights,
+        logical_y=2 * channel.y / width,
+    )
     grid.channel, grid.full_channel = channel, full_channel
     grid.half = half
     grid.prepare()
@@ -394,7 +304,8 @@ def make_grid(
     grid.radial_bounds = bounds(grid.channel.radial_patches, len(grid.r), offset=1)
     grid.transverse_bounds = bounds(grid.channel.transverse_patches, len(grid.y))
     grid.block_contractions = nx >= 65
-    if nx >= 65:
+    grid.fourier_derivatives = None
+    if grid.block_contractions:
         from .fourier import FourierDerivatives
 
         grid.fourier_derivatives = FourierDerivatives(nx, length)

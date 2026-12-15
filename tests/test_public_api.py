@@ -151,3 +151,34 @@ def test_neutral_ripple():
     charged = hp.charged_current(dilute, transverse_intervals=48, atol=1e-8)
     assert charged.converged
     np.testing.assert_allclose(charged.cartesian_current, flow.cartesian_current, atol=2e-8)
+
+
+def test_charged_ripple_with_wall_scalar(tmp_path):
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25, cosines=(0.00125,)))
+    standard = hp.solve_background(channel, T=0.5, mu=0.2, kw=0.01)
+    recycled = hp.solve_background(channel, T=0.5, mu=0.2, kw=0.01, recycled=True)
+    for background in (standard, recycled):
+        assert background.accepted
+        assert len(background.history) >= 2
+        wall = background.wall_scalar(-1)
+        assert wall.scalar_residual < 1e-12
+        np.testing.assert_allclose(wall.horizon_gradient.mean(), 0.01, atol=1e-14, rtol=0)
+    np.testing.assert_allclose(recycled.fields.bulk, standard.fields.bulk, atol=1e-8, rtol=0)
+
+    path = tmp_path / "ripple.npz"
+    standard.save(path)
+    audit = hp.load_background(path).audit()
+    assert audit["accepted_background"]
+    for key in ("solved", "dense", "horizon", "dense_horizon"):
+        for name, value in standard.diagnostics[key].items():
+            np.testing.assert_allclose(audit[key][name], value, rtol=1e-10, atol=1e-13)
+
+
+def test_neutral_planar_response_matches_master_field():
+    response = hp.planar_response(2, chemical_potential=0, audit=True)
+    tau = hp.neutral_profile(2)[0]
+    np.testing.assert_allclose(response["horizon_metric"], 2 * tau, rtol=1e-9)
+    assert response["S_electric_over_eta"] == 0
+    assert response["residual_max"] < 1e-10
+    coarse, fine = response["enriched_audit"]
+    assert fine["einstein_max"] < 1e-3 * coarse["einstein_max"]

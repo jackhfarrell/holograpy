@@ -5,7 +5,6 @@ rows. Only the preconditioner uses the stencils. The Newton operator keeps the f
 derivatives. Repeated applications reuse the work arrays.
 """
 
-from types import SimpleNamespace
 from typing import NamedTuple
 
 import numpy as np
@@ -13,7 +12,6 @@ from numba import get_num_threads, get_thread_id, njit, prange
 from numba.typed import List
 from scipy.linalg import qr
 from scipy.sparse import lil_matrix
-from scipy.sparse.linalg import spilu
 
 from ._stencils import _stencil_indices, _stencil_weights
 from .linalg import RealFourier, SparseLU, _sparse_solve
@@ -115,10 +113,7 @@ class RecycledPreconditioner:
         count = int(columns[-1]) + 1
         _, _, vh = np.linalg.svd(krylov.hessenberg[:count, :count], full_matrices=False)
         pending = min(self.rank, count)
-        if krylov.basis.dtype == np.float32:
-            _combine_basis_into(krylov.basis[:count], vh[-pending:].T, self.directions[:, :pending])
-        else:
-            np.matmul(krylov.basis[:count].T, vh[-pending:].T, out=self.directions[:, :pending])
+        _combine_basis_into(krylov.basis[:count], vh[-pending:].T, self.directions[:, :pending])
         # Apply the old inverse before replacing its saved directions
         for j in range(pending):
             self.precondition_into(self.directions[:, j], self.capture)
@@ -165,155 +160,50 @@ class RNInverseWorkspace(NamedTuple):
 
 
 class RNPreconditioner:
-    """Factor each Fourier mode at setup.
+    """Factor the coupled RN block and the two separate U and B equations by mode."""
 
-    The six metric and electric fields stay coupled, while U and B are inverted separately.
-    Setting coupled=True keeps all local RN couplings, and spectral=True uses full patch
-    derivatives. With both options and mode_spacing=1, the factors invert the clean spectral
-    Jacobian.
-    """
-
-    def __init__(
-        self,
-        problem,
-        *,
-        stencil_points=None,
-        coupled=False,
-        mode_spacing=None,
-        incomplete=False,
-        incomplete_from=9,
-        drop_tolerance=1e-4,
-        fill_factor=3,
-        incomplete_probe_limit=0.5,
-        spectral=False,
-        progress=None,
-        bounded_incomplete=False,
-        maximum_factor_bytes=None,
-        coefficient_data=None,
-    ):
-        if incomplete_from < 0 or drop_tolerance < 0 or fill_factor < 1:
-            raise ValueError("Incomplete factors need nonnegative cutoff/drop and fill >= 1")
-        if not np.isfinite(incomplete_probe_limit) or incomplete_probe_limit <= 0:
-            raise ValueError("The incomplete inverse probe limit must be finite and positive")
-        self.problem = SimpleNamespace(
-            grid=problem.grid,
-            parameters=problem.parameters,
-            reference=problem.reference,
-            bulk_shape=problem.bulk_shape,
-        )
-        self.coupled = coupled
-        self.spectral = spectral
-        self.incomplete = incomplete
-        self.incomplete_fallbacks = []
-        self.incomplete_modes = []
+    def __init__(self, problem):
+        self.problem = problem
         grid = problem.grid
-        if stencil_points is None:
-            stencil_points = 3 if len(grid.r) * len(grid.y) >= 2000 else 5
-        self.stencil_points = stencil_points
+        stencil_points = 3 if len(grid.r) * len(grid.y) >= 2000 else 5
         self.shape = problem.bulk_shape
         self.work = RNInverseWorkspace.allocate(self.shape)
         self.fourier = RealFourier.allocate(len(grid.x))
-        channel = getattr(grid, "channel", None)
-        modal = None if channel is None else channel.modal_matrices
-        self.radial_projection = None
-        self.transverse_projection = None
-        if modal is not None:
-            self.radial_projection = np.ascontiguousarray(modal.Ir[1:, 1:])
-            self.transverse_projection = np.ascontiguousarray(modal.Iy.T)
-        self.radial_patches = _patches(grid, "radial")
-        self.transverse_patches = _patches(grid, "transverse")
-        if spectral:
-            self.radial_stencils = _spectral_rows(grid.r, grid.Dr, grid.Drr, self.radial_patches)
-            self.transverse_stencils = _spectral_rows(
-                grid.y, grid.Dy, grid.Dyy, self.transverse_patches
-            )
-        else:
-            self.radial_stencils = _derivatives(
-                grid.r, self.radial_patches, stencil_points, even=True
-            )
-            self.transverse_stencils = _derivatives(grid.y, self.transverse_patches, stencil_points)
-        coefficients = _rn_coefficients(problem) if coefficient_data is None else coefficient_data
-        self.coefficients = coefficients
-        self.factors = []
-        self.scales = []
-        self.factor_nnz = 0
-        self.factor_storage_bytes = 0
-        self.incomplete_probe_defects = {}
-        polynomial = tuple(
-            self.differential_operator(0, coefficients, power=k).tocsc() for k in range(3)
+        modal = grid.channel.modal_matrices
+        self.radial_projection = np.ascontiguousarray(modal.Ir[1:, 1:])
+        self.transverse_projection = np.ascontiguousarray(modal.Iy.T)
+        self.radial_patches = tuple(
+            slice(p.start - 1, p.stop - 1) for p in grid.channel.radial_patches
         )
-        self.polynomial = polynomial
+        self.transverse_patches = grid.channel.transverse_patches
+        self.radial_stencils = _derivatives(grid.r, self.radial_patches, stencil_points, even=True)
+        self.transverse_stencils = _derivatives(grid.y, self.transverse_patches, stencil_points)
+        coefficients = _rn_coefficients(problem)
+        polynomial = tuple(self._differential_operator(coefficients, k) for k in range(3))
         maximum = len(grid.x) // 2
-        if mode_spacing is None:
-            mode_spacing = 1.35 if len(grid.x) >= 65 else 1.0
-        selected = list(range(min(8, maximum) + 1))
-        if mode_spacing <= 1:
+        if len(grid.x) < 65:
             selected = list(range(maximum + 1))
         else:
+            selected = list(range(9))
             while selected[-1] < maximum:
-                selected.append(
-                    min(maximum, max(selected[-1] + 1, int(round(selected[-1] * mode_spacing))))
-                )
-        self.factor_modes = np.array(selected, dtype=int)
-        self.mode_factor_indices = np.array(
-            [
-                int(np.argmin(abs(np.log1p(self.factor_modes) - np.log1p(mode))))
-                for mode in range(maximum + 1)
-            ]
-        )
+                selected.append(min(maximum, round(selected[-1] * 1.35)))
         unique_factors, unique_scales = [], []
         for mode in selected:
             wave = 2 * np.pi * mode / grid.length
-            matrix = self.factor_matrix(mode, wave, polynomial)
-            if not coupled and not np.any(matrix.data.imag):
+            matrix = polynomial[0] + 1j * wave * polynomial[1] - wave**2 * polynomial[2]
+            if not np.any(matrix.data.imag):
                 matrix = matrix.real
             norms = np.asarray(abs(matrix).max(axis=1).toarray()).ravel()
             scale = 1 / norms
             matrix = matrix.multiply(scale[:, None]).tocsc()
-            if incomplete and mode >= incomplete_from:
-                try:
-                    lu = spilu(
-                        matrix,
-                        drop_tol=drop_tolerance,
-                        fill_factor=fill_factor,
-                        diag_pivot_thresh=0.1,
-                    )
-                    # Check for tiny pivots even when factorization succeeds
-                    probe = np.column_stack(
-                        (np.ones(matrix.shape[0]), np.sin(np.arange(matrix.shape[0]) + 0.5))
-                    ).astype(matrix.dtype)
-                    solved = lu.solve(probe)
-                    defect = np.linalg.norm(matrix @ solved - probe, axis=0) / np.linalg.norm(
-                        probe, axis=0
-                    )
-                    self.incomplete_probe_defects[int(mode)] = defect.tolist()
-                    if not np.isfinite(defect).all():
-                        raise RuntimeError("Incomplete inverse produced nonfinite setup probes")
-                    if np.max(defect) > incomplete_probe_limit:
-                        raise RuntimeError("Incomplete inverse failed its setup probes")
-                    factor = SparseLU.from_factor(lu)
-                    self.incomplete_modes.append(mode)
-                except RuntimeError:
-                    if bounded_incomplete:
-                        raise RuntimeError(
-                            f"Bounded incomplete factor failed for Fourier mode {mode}"
-                        )
-                    self.incomplete_fallbacks.append(mode)
-                    factor = SparseLU.from_matrix(matrix)
-            else:
-                factor = SparseLU.from_matrix(matrix)
-            self.factor_storage_bytes += sum(a.nbytes for a in factor)
-            if (
-                maximum_factor_bytes is not None
-                and self.factor_storage_bytes > maximum_factor_bytes
-            ):
-                raise MemoryError(f"RN factors exceed the {maximum_factor_bytes}-byte budget")
-            unique_factors.append(factor)
+            unique_factors.append(SparseLU.from_matrix(matrix))
             unique_scales.append(scale)
-            self.factor_nnz += len(factor.lower_data) + len(factor.upper_data)
-            if progress is not None:
-                progress(int(mode), self.factor_nnz)
-        for index in self.mode_factor_indices:
+        self.factors = []
+        self.scales = []
+        # Nearby modes may share a factorization, but each parallel solve needs its own scratch.
+        frequencies = np.log1p(selected)
+        for mode in range(maximum + 1):
+            index = np.argmin(abs(frequencies - np.log1p(mode)))
             factor = unique_factors[index]
             owned = factor._replace(
                 real_scratch=np.empty_like(factor.real_scratch),
@@ -321,26 +211,20 @@ class RNPreconditioner:
             )
             self.factors.append(owned)
             self.scales.append(unique_scales[index])
-        self.mode_factors = tuple(self.factors)
-        self.mode_scales = tuple(self.scales)
-        self.parallel_modes = _homogeneous_factors(self.mode_factors)
-        self.parallel_factors = List(self.mode_factors) if self.parallel_modes else None
-        self.parallel_scales = np.stack(self.scales) if self.parallel_modes else None
-
-    def factor_matrix(self, mode, wave, polynomial):
-        """Evaluate the sparse matrix polynomial at the given longitudinal wave number."""
-        return polynomial[0] + 1j * wave * polynomial[1] - wave**2 * polynomial[2]
+        self.parallel_modes = _homogeneous_factors(self.factors)
+        if self.parallel_modes:
+            self.factors = List(self.factors)
+            self.scales = np.stack(self.scales)
 
     def precondition_into(self, vector, out):
         """Solve the independent Fourier strips."""
         work = self.work
         _to_fourier_layout(vector.reshape(self.shape), work.values)
         self.fourier.forward_into(work.values, work.modes)
-        self.rotate_rhs_modes()
         if self.parallel_modes:
             _solve_modes_into(
-                self.parallel_factors,
-                self.parallel_scales,
+                self.factors,
+                self.scales,
                 work.modes,
                 work.corrections,
                 work.rhs,
@@ -351,75 +235,48 @@ class RNPreconditioner:
                 _mode_rhs(work.modes, mode, scale, work.rhs[mode])
                 factor.solve_into(work.rhs[mode], work.solution[mode])
                 _store_mode(work.solution[mode], mode, work.corrections)
-        self.refine_fourier_modes()
-        self.rotate_solution_modes()
         self.fourier.inverse_into(work.corrections, work.values)
         _from_fourier_layout(work.values, work.nodal)
         target = out.reshape(self.shape)
-        if self.radial_projection is None:
-            np.copyto(target, work.nodal)
-        else:
-            nr = self.shape[1]
-            if getattr(self.problem.grid, "block_contractions", False):
-                from .modal_contract import radial_apply, transverse_apply
+        nr = self.shape[1]
+        if self.problem.grid.block_contractions:
+            from .modal_contract import radial_apply, transverse_apply
 
-                for field in range(8):
-                    radial_apply(
-                        work.nodal[field],
-                        self.radial_projection,
-                        self.problem.grid.radial_bounds,
-                        work.scratch,
-                    )
-                    transverse_apply(
-                        work.scratch,
-                        self.transverse_projection.T,
-                        self.problem.grid.transverse_bounds,
-                        target[field],
-                    )
-            else:
-                for field in range(8):
-                    np.matmul(
-                        self.radial_projection,
-                        work.nodal[field].reshape(nr, -1),
-                        out=work.scratch.reshape(nr, -1),
-                    )
-                    np.matmul(work.scratch, self.transverse_projection, out=target[field])
+            for field in range(8):
+                radial_apply(
+                    work.nodal[field],
+                    self.radial_projection,
+                    self.problem.grid.radial_bounds,
+                    work.scratch,
+                )
+                transverse_apply(
+                    work.scratch,
+                    self.transverse_projection.T,
+                    self.problem.grid.transverse_bounds,
+                    target[field],
+                )
+        else:
+            for field in range(8):
+                np.matmul(
+                    self.radial_projection,
+                    work.nodal[field].reshape(nr, -1),
+                    out=work.scratch.reshape(nr, -1),
+                )
+                np.matmul(work.scratch, self.transverse_projection, out=target[field])
         if self.problem.parameters.mu == 0:
             np.copyto(target[7], vector.reshape(self.shape)[7])
         return out
 
-    def refine_fourier_modes(self):
-        """Allow a small spectral correction before transforming back."""
-
-    def rotate_rhs_modes(self):
-        """Override to rotate the Fourier right-hand side for real factors."""
-
-    def rotate_solution_modes(self):
-        """Override to restore the physical phase before transforming back."""
-
-    def differential_operator(self, wave, coefficients=None, *, power=None, bulk_matrix=None):
-        """Assemble the strip operator at the given wave number with the local coefficients
-        held fixed.
-
-        Supplying power selects a single power of the wave number, while bulk_matrix reuses
-        the bulk rows.
-        """
-        if coefficients is None:
-            coefficients = self.coefficients
+    def _differential_operator(self, coefficients, power):
+        """Assemble the coefficient of (ik)**power in the strip operator."""
         bulk, wall = coefficients
-        constant = 1 if power in (None, 0) else 0
-        linear = 1j * wave if power is None else int(power == 1)
-        quadratic = -(wave**2) if power is None else int(power == 2)
+        constant, linear, quadratic = int(power == 0), int(power == 1), int(power == 2)
         grid, p = self.problem.grid, self.problem.parameters
         nr, ny = len(grid.r), len(grid.y)
         points = nr * ny
-        matrix = (
-            lil_matrix((8 * points, 8 * points), dtype=complex)
-            if bulk_matrix is None
-            else bulk_matrix.tolil()
-        )
+        matrix = lil_matrix((8 * points, 8 * points), dtype=complex)
         radial, transverse = self.radial_stencils, self.transverse_stencils
-        for i in range(nr - 1) if bulk_matrix is None else ():
+        for i in range(nr - 1):
             ri, dr, drr = radial[i]
             for j in range(ny):
                 yj, dy, dyy = transverse[j]
@@ -427,13 +284,9 @@ class RNPreconditioner:
                     row = equation * points + i * ny + j
                     local = {}
                     for field in range(8):
-                        if not self.coupled and not _same_block(equation, field):
+                        if not _same_block(equation, field):
                             continue
-                        c = (
-                            bulk[i, j, equation, field]
-                            if bulk.ndim == 5
-                            else bulk[i, equation, field]
-                        )
+                        c = bulk[i, equation, field]
                         _add(
                             local,
                             field * points + i * ny + j,
@@ -443,22 +296,18 @@ class RNPreconditioner:
                             _add(
                                 local,
                                 field * points + k * ny + j,
-                                (constant * c[1] + linear * c[7]) * d + constant * c[4] * dd,
+                                constant * c[1] * d + constant * c[4] * dd,
                             )
                         for k, d, dd in zip(yj, dy, dyy):
                             _add(
                                 local,
                                 field * points + i * ny + k,
-                                (constant * c[3] + linear * c[9]) * d + constant * c[6] * dd,
+                                constant * c[3] * d + constant * c[6] * dd,
                             )
-                        if constant and c[8] != 0:
-                            for k, d in zip(ri, dr):
-                                for ell, e in zip(yj, dy):
-                                    _add(local, field * points + k * ny + ell, c[8] * d * e)
                     _set_row(matrix, row, local)
         for side, j in enumerate((0, ny - 1)):
             for i in range(nr - 1):
-                if side == 0 and getattr(grid, "half", False):
+                if side == 0 and grid.half:
                     for equation in range(8):
                         row = equation * points + i * ny + j
                         scale = constant * (
@@ -480,7 +329,7 @@ class RNPreconditioner:
                     row = equation * points + i * ny + j
                     local = {}
                     for field in range(8):
-                        if not self.coupled and not _same_block(equation, field):
+                        if not _same_block(equation, field):
                             continue
                         c = wall[side, i, equation, field]
                         _add(local, field * points + i * ny + j, constant * c[0] + linear * c[2])
@@ -555,18 +404,6 @@ def _same_block(equation, field):
     return True
 
 
-def _patches(grid, direction):
-    channel = getattr(grid, "channel", None)
-    if channel is None:
-        return (slice(0, len(grid.r) if direction == "radial" else len(grid.y)),)
-    patches = getattr(channel, direction + "_patches")
-    if not patches:
-        return (slice(0, len(grid.r) if direction == "radial" else len(grid.y)),)
-    if direction == "radial":
-        return tuple(slice(p.start - 1, p.stop - 1) for p in patches)
-    return patches
-
-
 def _derivatives(nodes, patches, count, *, even=False):
     rows = [None] * len(nodes)
     for patch in patches:
@@ -610,7 +447,7 @@ def _rn_coefficients(problem):
     coordinate = np.zeros(1)
     height = np.ones(1)
 
-    def evaluate():
+    def evaluate(connection_first=None):
         static_metric_jets(
             radius,
             coordinate,
@@ -637,16 +474,17 @@ def _rn_coefficients(problem):
             p.kappa2 / p.gF2,
             tensors,
             tensor_scratch,
+            connection_first,
         )
 
-    evaluate()
+    evaluate(reference_first)
     reference_connection[:] = tensors.connection
-    _connection_first(jets.first, jets.second, tensors.inverse, reference_first)
-    bulk = np.empty((nr, 8, 8, 10))
-    wall = np.empty((2, nr, 8, 8, 10))
+    # At RN the metric is diagonal, so the mixed principal derivatives vanish.
+    bulk = np.empty((nr, 8, 8, 7))
+    wall = np.empty((2, nr, 8, 8, 7))
     epsilon = 1e-30
     for field in range(8):
-        for derivative in range(10):
+        for derivative in range(7):
             values.fill(0)
             derivatives.fill(0)
             if derivative == 0:
@@ -665,38 +503,11 @@ def _rn_coefficients(problem):
                 bulk[:, :, field, derivative],
                 wall[:, :, :, field, derivative],
             )
-    # The diagonal RN metric makes the mixed principal derivatives vanish
-    bulk[..., 7:] = 0
     # Use matching derivative inputs so small near-boundary terms survive
     for coefficients in (bulk, wall):
         scale = np.max(abs(coefficients), axis=-2, keepdims=True)
         coefficients[abs(coefficients) < 2e-13 * scale] = 0
     return bulk, wall
-
-
-@njit(cache=True)
-def _connection_first(first, second, inverse, out):
-    dH = np.empty((4, 4, 4), np.complex128)
-    for point in range(len(first)):
-        H, dg, ddg = inverse[point], first[point], second[point]
-        dH.fill(0)
-        for k in range(4):
-            for a in range(4):
-                for b in range(4):
-                    for c in range(4):
-                        for d in range(4):
-                            dH[k, a, b] -= H[a, c] * dg[k, c, d] * H[d, b]
-        for k in range(4):
-            for a in range(4):
-                for b in range(4):
-                    for c in range(4):
-                        value = 0j
-                        for d in range(4):
-                            value += (
-                                dH[k, a, d] * (dg[b, d, c] + dg[c, d, b] - dg[d, b, c])
-                                + H[a, d] * (ddg[k, b, d, c] + ddg[k, c, d, b] - ddg[k, d, b, c])
-                            ) / 2
-                        out[point, k, a, b, c] = value
 
 
 @njit(cache=True)
@@ -776,13 +587,3 @@ def _store_mode(source, mode, out):
                 else:
                     out[2 * mode - 1, a, i, j] = value.real
                     out[2 * mode, a, i, j] = -value.imag
-
-
-def _spectral_rows(nodes, first, second, patches):
-    """Use full patch derivatives without making dense modal blocks."""
-    rows = [None] * len(nodes)
-    for patch in patches:
-        indices = np.arange(len(nodes))[patch]
-        for i in indices:
-            rows[i] = (indices, first[i, indices], second[i, indices])
-    return rows

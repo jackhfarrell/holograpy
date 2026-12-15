@@ -64,35 +64,24 @@ def height_jets(grid, zh, radius=None, x=None):
 
     For Y=H*y+C, keeping C_x, C_r/r and C separate avoids dividing by y at the centerline.
     """
-    jets = _height_jets(grid, zh, radius, x)
-    if not (getattr(grid, "center_cosines", ()) or getattr(grid, "center_sines", ())):
+    radius = grid.r if radius is None else np.asarray(radius)
+    x = grid.x if x is None else np.asarray(x)
+    jets = _height_jets(radius, x, zh, grid.length, grid.width_cosines, grid.width_sines)
+    if not (grid.center_cosines or grid.center_sines):
         return jets
-    from types import SimpleNamespace
-
-    center = SimpleNamespace(
-        r=grid.r,
-        x=grid.x,
-        length=grid.length,
-        width_cosines=grid.center_cosines,
-        width_sines=grid.center_sines,
-    )
-    translation = _height_jets(center, zh, radius, x)
+    translation = _height_jets(radius, x, zh, grid.length, grid.center_cosines, grid.center_sines)
     translation[0, :, :, 0] -= 1
     return np.concatenate((jets, translation[[1, 2, 0]]), axis=0)
 
 
-def _height_jets(grid, zh, radius=None, x=None):
-    radius = grid.r if radius is None else np.asarray(radius)
-    x = grid.x if x is None else np.asarray(x)
+def _height_jets(radius, x, zh, length, cosines, sines):
     r, xx = radius[:, None], x[None, :]
     rho, z = r * r, zh * (1 - r * r)
     shape = (len(radius), len(x))
     arrays = [np.zeros(shape) for _ in range(10)]
     H, Hx, Hxx, Hxxx, Hrho, Hrhox, Hrhoxx, Hrho2, Hrho2x, Hrho3 = arrays
-    k0 = 2 * np.pi / grid.length
+    k0 = 2 * np.pi / length
     H[:] = 1
-    cosines = getattr(grid, "width_cosines", ())
-    sines = getattr(grid, "width_sines", ())
     for n in range(1, max(len(cosines), len(sines)) + 1):
         c = cosines[n - 1] if n <= len(cosines) else 0
         s = sines[n - 1] if n <= len(sines) else 0

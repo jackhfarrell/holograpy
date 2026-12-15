@@ -8,12 +8,12 @@ import numpy as np
 from .geometry import Channel, Mesh
 from .spectral import background as archive
 from .spectral._maxwell import _mean_charge_density
-from .spectral.chunked_validation import diagnose_chunked
 from .spectral.equilibrium import ChannelProblem, Fields, solve_equilibrium
 from .spectral.grid import transfer_fields
 from .spectral.inexact_newton import solve_recycled
 from .spectral.parameters import Parameters
 from .spectral.preconditioning import RecycledPreconditioner, RNPreconditioner
+from .spectral.validation import diagnose
 from .spectral.wall_axion import solve_wall
 
 
@@ -56,7 +56,7 @@ class Background:
         return _mean_charge_density(self.problem, self.fields)
 
     def audit(self):
-        return diagnose_chunked(self.problem, self.fields, radial_rows=2)
+        return diagnose(self.problem, self.fields)
 
     def save(self, path):
         archive.save_background(path, self.problem, self.fields, self.diagnostics, self.history)
@@ -121,7 +121,7 @@ def solve_background(
         raise ValueError("Use finite sources and positive temperature and couplings")
     grid = mesh.grid(channel)
     parameters = Parameters(T=T, mu=mu, W=channel.width, L=L, kappa2=kappa2, gF2=gF2, kw=kw)
-    problem = ChannelProblem(grid, parameters, split_jvp=True, batched_jets=True)
+    problem = ChannelProblem(grid, parameters, batched_jets=True)
     state = _seed_fields(seed, grid)
     if recycled:
         inverse = RecycledPreconditioner(RNPreconditioner(problem), rank=6)
@@ -148,7 +148,7 @@ def solve_background(
             callback=callback,
         )
     # A Newton root still has to satisfy the field equations between collocation points
-    report = diagnose_chunked(problem, result.fields, radial_rows=2)
+    report = diagnose(problem, result.fields)
     report.update(
         physics_accepted=bool(report["accepted_background"]),
         root_converged=bool(result.converged),

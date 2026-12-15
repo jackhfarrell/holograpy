@@ -130,7 +130,6 @@ def _static_point_reduced(
     m = np.int64(p) if metric_index < 0 else np.int64(metric_index)
     ref = np.int64(p) if reference_index < 0 else np.int64(reference_index)
     g, dg, ddg = metric[m], first[m], second[m]
-    offset = 4 - ddg.shape[0]
     H, gamma = out.inverse[p], out.connection[p]
     dH, dgamma = scratch.inverse_first[worker], scratch.connection_first[worker]
     dxi = scratch.vector_first[worker]
@@ -162,13 +161,13 @@ def _static_point_reduced(
         gamma[0, 0, i] = gamma[0, i, 0] = dg[i, 0, 0] * H[0, 0] / 2
         for k in range(1, 4):
             dgamma[k, 0, 0, i] = dgamma[k, 0, i, 0] = (
-                ddg[k - offset, i - offset, 0, 0] * H[0, 0] + dg[i, 0, 0] * dH[k, 0, 0]
+                ddg[k - 1, i - 1, 0, 0] * H[0, 0] + dg[i, 0, 0] * dH[k, 0, 0]
             ) / 2
         for j in range(1, 4):
             gamma[i, 0, 0] -= H[i, j] * dg[j, 0, 0] / 2
             for k in range(1, 4):
                 dgamma[k, i, 0, 0] -= (
-                    dH[k, i, j] * dg[j, 0, 0] + H[i, j] * ddg[k - offset, j - offset, 0, 0]
+                    dH[k, i, j] * dg[j, 0, 0] + H[i, j] * ddg[k - 1, j - 1, 0, 0]
                 ) / 2
         for b in range(1, 4):
             for c in range(1, 4):
@@ -180,9 +179,9 @@ def _static_point_reduced(
                             dH[k, i, d] * lower
                             + H[i, d]
                             * (
-                                ddg[k - offset, b - offset, d, c]
-                                + ddg[k - offset, c - offset, d, b]
-                                - ddg[k - offset, d - offset, b, c]
+                                ddg[k - 1, b - 1, d, c]
+                                + ddg[k - 1, c - 1, d, b]
+                                - ddg[k - 1, d - 1, b, c]
                             )
                         ) / 2
     xi = out.deturck[p]
@@ -276,7 +275,6 @@ def _static_point_harmonic(
     w = get_thread_id()
     g, dg, ddg = metric[metric_index], first[metric_index], second[metric_index]
     ref = reference_index
-    offset = 4 - ddg.shape[0]
     H, G = out.inverse[p], out.connection[p]
     dH = scratch.inverse_first[w]
     lower = scratch.connection_first[w, 0]
@@ -369,9 +367,7 @@ def _static_point_harmonic(
         trace = G[0, 0, i]
         for j in range(1, 4):
             trace += G[j, j, i]
-            reduced += (
-                -H[i, j] * ddg[i - offset, j - offset, 0, 0] / 2 + dH[i, i, j] * lower[j, 0, 0]
-            )
+            reduced += -H[i, j] * ddg[i - 1, j - 1, 0, 0] / 2 + dH[i, i, j] * lower[j, 0, 0]
         reduced += (trace - 2 * G[0, 0, i] + xi_lower[i]) * G[i, 0, 0]
     out.einstein[p, 0, 0] = reduced + 3 * g[0, 0] / L**2 - coupling * electric / 2
     for a in range(1, 4):
@@ -383,7 +379,7 @@ def _static_point_harmonic(
                 trace = G[0, 0, c]
                 for d in range(1, 4):
                     trace += G[d, d, c]
-                    reduced -= H[c, d] * ddg[c - offset, d - offset, a, b] / 2
+                    reduced -= H[c, d] * ddg[c - 1, d - 1, a, b] / 2
                     reduced += dH[c, c, d] * lower[d, a, b]
                     reduced -= dH[b, c, d] * dg[a, c, d] / 2
                     reduced -= (dH[a, c, d] * lower[b, c, d] + dH[b, c, d] * lower[a, c, d]) / 2

@@ -3,6 +3,7 @@
 ## 0.2.0
 
 - Add `Background.mean_charge_density()` to report the total conserved charge of an accepted background divided by its projected area.
+- Simplify the spectral solvers by removing unused internal options and consolidating the checks of the Einstein–Maxwell equations.
 
 ## 0.1.0
 

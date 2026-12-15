@@ -137,7 +137,7 @@ class HorizonStokes:
         X, Y = np.exp(lX), np.exp(lY)
         h = g.h[:, None]
         c = g.dh[:, None] * g.y[None, :] + B
-        c += getattr(g, "dcenter", np.zeros(len(g.x)))[:, None]
+        c += g.dcenter[:, None]
         conformal = (p.L / problem.reference.zh) ** 2
         self.metric = np.empty((len(g.x), len(g.y), 2, 2))
         self.metric[..., 0, 0] = conformal * (X + Y * c**2)

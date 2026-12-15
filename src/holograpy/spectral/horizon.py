@@ -29,11 +29,7 @@ def metric_jets(grid, fields, p, zh):
 
 def _trace_metric_jets(grid, nodal, drho, dy, dyy, p, zh):
     dx = np.einsum("ij,ajk->aik", grid.Dx, nodal)
-    dxx = (
-        np.einsum("ij,ajk->aik", grid.Dxx, nodal)
-        if hasattr(grid, "Dxx")
-        else (np.einsum("ij,ajk->aik", grid.Dx, dx))
-    )
+    dxx = np.einsum("ij,ajk->aik", grid.Dx, dx)
     dxy = np.einsum("ij,ajk->aik", grid.Dx, dy)
     shape = (len(grid.x), len(grid.y))
 
@@ -63,7 +59,7 @@ def _trace_metric_jets(grid, nodal, drho, dy, dyy, p, zh):
     h.second[..., 2, 2] = (grid.Dx @ grid.dh)[:, None]
     dh.first[..., 2] = (grid.Dx @ grid.dh)[:, None]
     dh.second[..., 2, 2] = (grid.Dx @ grid.Dx @ grid.dh)[:, None]
-    if getattr(grid, "warp_roughness", False):
+    if grid.warp_roughness:
         from .warped import height_jets
 
         geometry = height_jets(grid, zh, radius=[0])[:, 0]

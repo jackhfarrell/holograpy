@@ -32,8 +32,8 @@ def planar_response(
         width=1,
     )
     p = Parameters(T=1, mu=chemical_potential, W=1)
-    problem = ChannelProblem(grid, p, split_jvp=True)
-    problem.set_linearization(Fields.zeros(grid))
+    problem = ChannelProblem(grid, p)
+    problem.set_linearization(Fields.zeros(grid).bulk)
     fields = FIELDS if chemical_potential else FIELDS[:-1]
     phase = wave * grid.x
     basis = np.array([np.sin(phase) if index == 4 else np.cos(phase) for index in fields])
@@ -108,9 +108,8 @@ def audit_response(problem, direction):
     """Check the first-order solution on a finer grid at two perturbation amplitudes."""
     from types import SimpleNamespace
 
-    from holograpy.spectral.chunked_validation import physical_diagnostics_chunked
     from holograpy.spectral.grid import transfer_fields
-    from holograpy.spectral.validation import refined_grid
+    from holograpy.spectral.validation import physical_diagnostics, refined_grid
 
     grid = refined_grid(problem.grid)
     enriched = SimpleNamespace(
@@ -124,8 +123,8 @@ def audit_response(problem, direction):
 
     audits = []
     for amplitude in (1e-4, 1e-6):
-        actual = physical_diagnostics_chunked(enriched, Fields(amplitude * full))
-        flat_gauge = physical_diagnostics_chunked(enriched, Fields(amplitude * remainder))
+        actual = physical_diagnostics(enriched, Fields(amplitude * full))
+        flat_gauge = physical_diagnostics(enriched, Fields(amplitude * remainder))
         audits.append(
             dict(
                 amplitude=amplitude,

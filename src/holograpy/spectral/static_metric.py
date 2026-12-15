@@ -22,14 +22,12 @@ class MetricJets(NamedTuple):
     volume: np.ndarray
 
     @classmethod
-    def workspace(cls, count, dtype=float, *, static=False):
-        """Allocate the metric and electric derivatives, storing only the spatial second
-        derivatives of the metric when static=True.
-        """
+    def workspace(cls, count, dtype=float):
+        """Only spatial second derivatives enter the static metric equations."""
         return cls(
             np.empty((count, 4, 4), dtype),
             np.empty((count, 4, 4, 4), dtype),
-            np.empty((count, 3 if static else 4, 3 if static else 4, 4, 4), dtype),
+            np.empty((count, 3, 3, 4, 4), dtype),
             np.empty((count, 4, 4), dtype),
             np.empty((count, 4, 4, 4), dtype),
             np.empty(count, dtype),
@@ -320,9 +318,6 @@ def _store(jet, factor, metric, first, second, a, b):
     metric[a, b] = metric[b, a] = factor * jet[0]
     for k in range(4):
         first[k, a, b] = first[k, b, a] = factor * jet[1 + k]
-    offset = 4 - second.shape[0]
-    for k in range(second.shape[0]):
-        for j in range(second.shape[1]):
-            second[k, j, a, b] = second[k, j, b, a] = (
-                factor * jet[5 + 4 * (k + offset) + j + offset]
-            )
+    for k in range(1, 4):
+        for j in range(1, 4):
+            second[k - 1, j - 1, a, b] = second[k - 1, j - 1, b, a] = factor * jet[5 + 4 * k + j]

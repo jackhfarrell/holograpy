@@ -9,24 +9,6 @@ from typing import NamedTuple
 import numpy as np
 
 
-class BulkState(NamedTuple):
-    """Physical tensors on the active radial nodes.
-
-    In first and potential_first, the derivative index comes first, and Maxwell is
-    partial_a(sqrt(-g) F^{at}) before multiplying by 1/gF2.
-    """
-
-    metric: np.ndarray
-    inverse: np.ndarray
-    first: np.ndarray
-    connection: np.ndarray
-    deturck: np.ndarray
-    einstein: np.ndarray
-    deturck_term: np.ndarray
-    maxwell: np.ndarray
-    potential_first: np.ndarray
-
-
 # Differentiate the fundamental fields so nonlinear factors keep their exact chain rules
 class _Jet(NamedTuple):
     """Carry a scalar and its first two coordinate derivatives through the metric."""

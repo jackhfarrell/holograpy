@@ -10,7 +10,6 @@ from typing import NamedTuple
 
 import numpy as np
 from numba import njit
-from scipy.interpolate import barycentric_interpolate
 from scipy.sparse import lil_matrix
 from scipy.special import roots_legendre
 
@@ -82,7 +81,7 @@ def solve_neutral_boundary_current(
     nrho, nx, ny = coeff.A.shape
     h = grid.h[:, None]
     tilt = grid.dh[:, None] * grid.y[None, :] + bulk[6, 0]
-    tilt += getattr(grid, "dcenter", np.zeros(len(grid.x)))[:, None]
+    tilt += grid.dcenter[:, None]
     anisotropy = (bulk[2, 0] - bulk[3, 0]) / 2
     ratio, inverse_ratio = np.exp(anisotropy), np.exp(-anisotropy)
     yy_correction = (np.expm1(anisotropy) + inverse_ratio * tilt**2) / h
@@ -197,12 +196,7 @@ def solve_neutral_boundary_current(
     cartesian_current = np.array(
         (
             boundary_current[0] / h,
-            (
-                (dh * y + getattr(grid, "dcenter", np.zeros(len(grid.x)))[:, None])
-                * boundary_current[0]
-                + h * boundary_current[1]
-            )
-            / h,
+            ((dh * y + grid.dcenter[:, None]) * boundary_current[0] + h * boundary_current[1]) / h,
         )
     )
     section_current = py @ grid.integration_weights
@@ -278,22 +272,6 @@ class _Coefficients(NamedTuple):
     Cyy: np.ndarray
 
 
-def _transport_resolution(source, radial_intervals, transverse_intervals, longitudinal_points):
-    """Choose the radial and transverse interval counts and the number of Fourier points."""
-    channel = getattr(source, "channel", None)
-    if channel is not None and channel.modal_matrices:
-        nr = max(24, max(channel.radial_intervals))
-        ny = max(24, 2 * max(channel.transverse_intervals))
-    else:
-        nr, ny = len(source.r) - 1, len(source.y) - 1
-        if getattr(source, "half", False):
-            ny *= 2
-    nr = nr if radial_intervals is None else radial_intervals
-    ny = ny if transverse_intervals is None else transverse_intervals
-    nx = len(source.x) if longitudinal_points is None else longitudinal_points
-    return nr, ny, nx
-
-
 def _transport_geometry(
     problem,
     fields,
@@ -304,72 +282,56 @@ def _transport_geometry(
     target_grid=None,
 ):
     source = problem.grid
-    nr, ny, nx = _transport_resolution(
-        source, radial_intervals, transverse_intervals, longitudinal_points
+    target = target_grid
+    if target is None:
+        nr = radial_intervals
+        ny = transverse_intervals
+        nx = longitudinal_points
+        if nr is None:
+            nr = max(24, max(source.channel.radial_intervals))
+        if ny is None:
+            ny = max(24, 2 * max(source.channel.transverse_intervals))
+        if nx is None:
+            nx = len(source.x)
+        target = PeriodicGrid.periodic(nr, nx, ny, source.length, source.width)
+    projector = _periodic_projection(
+        target.x, source.x, source.length, min(len(source.x), len(target.x)) // 2
     )
-    target_x = (
-        source.length * (np.arange(nx) - nx // 2) / nx if target_grid is None else target_grid.x
-    )
-    projector = _periodic_projection(target_x, source.x, source.length, min(len(source.x), nx) // 2)
-    target = (
-        target_grid
-        if target_grid is not None
-        else PeriodicGrid.periodic(
-            nr,
-            nx,
-            ny,
-            source.length,
-            source.width,
-            h=lambda _: projector @ source.h,
-            wall_grading=source.wall_grading,
-            radial_sampling="lobatto",
-        )
-    )
-    target.center = projector @ getattr(source, "center", np.zeros(len(source.x)))
+    target.center = projector @ source.center
     target.h = projector @ source.h
+    if target_grid is None and np.any(target.h <= 0):
+        raise ValueError("h(x) must return positive values on the periodic grid")
     target.dh = target.Dx @ target.h
     target.dcenter = target.Dx @ target.center
     # Evaluate each patch on its own to avoid interpolating across duplicate nodes
-    values = fields.bulk if hasattr(fields, "bulk") else np.asarray(fields)
-    if hasattr(source, "channel") and source.channel.modal_matrices:
-        channel = source.channel
-        R = np.zeros((len(target.r), len(source.r)))
-        rho = target.r
-        rb = channel.radial_breaks
-        ids = np.searchsorted(rb[1:-1], rho, side="right")
-        for domain, (patch, lo, hi) in enumerate(zip(channel.radial_patches, rb[:-1], rb[1:])):
-            selected = np.flatnonzero(ids == domain)
-            basis = np.polynomial.chebyshev.chebvander(
-                2 * (rho[selected] - lo) / (hi - lo) - 1, patch.stop - patch.start - 1
-            )
-            R[np.ix_(selected, np.arange(patch.start - 1, patch.stop - 1))] = basis
-        Y = np.zeros((len(target.y), len(source.y)))
-        yb = channel.transverse_breaks
-        target_eta = abs(target.logical_y) if getattr(source, "half", False) else target.logical_y
-        ids = np.searchsorted(yb[1:-1], target_eta, side="right")
-        for domain, (patch, lo, hi) in enumerate(zip(channel.transverse_patches, yb[:-1], yb[1:])):
-            selected = np.flatnonzero(ids == domain)
-            basis = np.polynomial.chebyshev.chebvander(
-                2 * (target_eta[selected] - lo) / (hi - lo) - 1,
-                patch.stop - patch.start - 1,
-            )
-            Y[np.ix_(selected, np.arange(patch.start, patch.stop))] = basis
-        radial = np.einsum("ij,ajxy->aixy", R, values)
-        longitudinal = np.einsum("px,arxy->arpy", projector, radial)
-        transverse = np.einsum("ij,arxj->arxi", Y, longitudinal)
-        if getattr(source, "half", False):
-            transverse[[5, 6]] *= np.sign(target.logical_y)[None, None, None, :]
-    else:
-        if source.radial_sampling == "even-radau":
-            source_coordinate, target_coordinate = source.r**2, target.r
-        else:
-            source_coordinate, target_coordinate = source.r, np.sqrt(target.r)
-        radial = barycentric_interpolate(source_coordinate, values, target_coordinate, axis=1)
-        longitudinal = np.einsum("px,arxy->arpy", projector, radial)
-        transverse = barycentric_interpolate(
-            source.logical_y, longitudinal, target.logical_y, axis=3
+    channel = source.channel
+    R = np.zeros((len(target.r), len(source.r)))
+    rho = target.r
+    rb = channel.radial_breaks
+    ids = np.searchsorted(rb[1:-1], rho, side="right")
+    for domain, (patch, lo, hi) in enumerate(zip(channel.radial_patches, rb[:-1], rb[1:])):
+        selected = np.flatnonzero(ids == domain)
+        basis = np.polynomial.chebyshev.chebvander(
+            2 * (rho[selected] - lo) / (hi - lo) - 1, patch.stop - patch.start - 1
         )
-    if getattr(source, "warp_roughness", False):
+        R[np.ix_(selected, np.arange(patch.start - 1, patch.stop - 1))] = basis
+    Y = np.zeros((len(target.y), len(source.y)))
+    yb = channel.transverse_breaks
+    target_eta = abs(target.logical_y) if source.half else target.logical_y
+    ids = np.searchsorted(yb[1:-1], target_eta, side="right")
+    for domain, (patch, lo, hi) in enumerate(zip(channel.transverse_patches, yb[:-1], yb[1:])):
+        selected = np.flatnonzero(ids == domain)
+        basis = np.polynomial.chebyshev.chebvander(
+            2 * (target_eta[selected] - lo) / (hi - lo) - 1,
+            patch.stop - patch.start - 1,
+        )
+        Y[np.ix_(selected, np.arange(patch.start, patch.stop))] = basis
+    radial = np.einsum("ij,ajxy->aixy", R, fields.bulk)
+    longitudinal = np.einsum("px,arxy->arpy", projector, radial)
+    transverse = np.einsum("ij,arxj->arxi", Y, longitudinal)
+    if source.half:
+        transverse[[5, 6]] *= np.sign(target.logical_y)[None, None, None, :]
+    if source.warp_roughness:
         from .warped import height_jets
 
         geometry = height_jets(source, problem.reference.zh, radius=np.sqrt(target.r), x=target.x)
@@ -385,8 +347,6 @@ def _transport_geometry(
             transverse[5] += ratio[:, :, None] * geometry[4, :, :, 0, None]
             transverse[6] += ratio[:, :, None] * geometry[3, :, :, 0, None]
             transverse[6] -= target.dcenter[None, :, None]
-    if hasattr(getattr(problem, "bulk_operator", None), "physical_fields"):
-        transverse = problem.bulk_operator.physical_fields(target, transverse, rho=True)
     return target, np.ascontiguousarray(transverse)
 
 

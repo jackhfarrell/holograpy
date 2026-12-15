@@ -48,11 +48,8 @@ class ChannelGrid:
     modal_matrices: ModalMatrices | None = None
 
     @classmethod
-    def chebyshev(cls, radial_intervals, channel_intervals, width, *, wall_grading=0.0):
-        """Use Chebyshev points including both ends, with one more point than intervals.
-
-        The map y=(W/2)*[(1+b)*eta-b*eta³] clusters points at the walls for 0<=b<1/2.
-        """
+    def chebyshev(cls, radial_intervals, channel_intervals, width):
+        """Use Chebyshev points including both ends, with one more point than intervals."""
         width = float(width)
         axes = []
         for intervals, lower, upper in (
@@ -74,25 +71,16 @@ class ChannelGrid:
             axes.append((nodes, derivative))
 
         (r, Dr), (y, Dy) = axes
-        if wall_grading == 0:
-            return cls(r, y, Dr, Dy)
-        eta = 2 * y / width
-        jacobian = 1 + wall_grading - 3 * wall_grading * eta**2
-        jacobian_first = -12 * wall_grading * eta / width
-        # Differentiating the map analytically avoids interpolating 1/J between derivatives
-        Dyy = (Dy @ Dy) / jacobian[:, None] ** 2
-        Dyy -= (jacobian_first / jacobian**3)[:, None] * Dy
-        y = width / 2 * ((1 + wall_grading) * eta - wall_grading * eta**3)
-        return cls(r, y, Dr, Dy / jacobian[:, None], Dyy, float(wall_grading))
+        return cls(r, y, Dr, Dy)
 
     @classmethod
-    def even_radau(cls, radial_intervals, channel_intervals, width, *, wall_grading=0.0):
+    def even_radau(cls, radial_intervals, channel_intervals, width):
         """Use polynomials in rho=r² with the horizon value stored separately.
 
         The bulk grid includes the boundary and omits r=0, so we extrapolate the horizon
         value from the polynomial, which already has zero radial derivative there.
         """
-        grid = cls.chebyshev(radial_intervals, channel_intervals, width, wall_grading=wall_grading)
+        grid = cls.chebyshev(radial_intervals, channel_intervals, width)
         count = radial_intervals
         angles = 2 * np.pi * np.arange(count - 1, -1, -1) / (2 * count - 1)
         rho = (1 + np.cos(angles)) / 2
@@ -117,14 +105,14 @@ class ChannelGrid:
         return grid
 
     @classmethod
-    def radial_domains(cls, intervals, breaks, channel_intervals, width, *, wall_grading=0.0):
+    def radial_domains(cls, intervals, breaks, channel_intervals, width):
         """Match polynomials in rho=r² across patches.
 
         The breaks run from 0 to 1 with one order per patch, and the first patch omits the
         horizon. At each join, two matching conditions, one for the field and one for its
         radial derivative, replace the bulk rows.
         """
-        first = cls.even_radau(intervals[0], channel_intervals, width, wall_grading=wall_grading)
+        first = cls.even_radau(intervals[0], channel_intervals, width)
         end = breaks[1]
         first.r *= np.sqrt(end)
         first.Dr /= np.sqrt(end)
@@ -179,7 +167,6 @@ class ChannelGrid:
             y=np.concatenate(nodes),
             Dy=Dy,
             Dyy=Dyy,
-            wall_grading=0.0,
             transverse_patches=tuple(patches),
             transverse_breaks=tuple(breaks),
             transverse_intervals=tuple(intervals),
@@ -194,8 +181,8 @@ class ChannelGrid:
         nr, ny = len(self.r), len(self.y)
         Vr, Dr, Drr = (np.zeros((nr, nr)) for _ in range(3))
         Vr[0, 0] = 1
-        patches = self.radial_patches or (slice(1, nr),)
-        breaks = self.radial_breaks or (0.0, 1.0)
+        patches = self.radial_patches
+        breaks = self.radial_breaks
         for patch, lo, hi in zip(patches, breaks[:-1], breaks[1:]):
             rho = self.r[patch] ** 2
             x = 2 * (rho - lo) / (hi - lo) - 1
@@ -207,8 +194,7 @@ class ChannelGrid:
         _, d, _ = _chebyshev_basis(np.r_[-1.0, np.zeros(first.stop - first.start - 1)])
         Drr[0, first] = 4 / (breaks[1] - breaks[0]) * d[0]
         Vy, Dy, Dyy = (np.zeros((ny, ny)) for _ in range(3))
-        patches = self.transverse_patches or (slice(0, ny),)
-        for patch in patches:
+        for patch in self.transverse_patches:
             y = self.y[patch]
             width = y[-1] - y[0]
             v, d, dd = _chebyshev_basis(2 * (y - y[0]) / width - 1)
@@ -223,67 +209,6 @@ class ChannelGrid:
                 Vr, Vy, Dr, Drr, Dy, Dyy, np.linalg.inv(Vr), np.linalg.inv(Vy)
             ),
         )
-
-    def evaluate(self, values, out, scratch=None):
-        """Return nodal values, copying the input if it is already nodal."""
-        if not self.modal_matrices:
-            np.copyto(out, values)
-            return out
-        if scratch is None:
-            scratch = np.empty_like(values)
-        Vr, Vy = self.modal_matrices[:2]
-        np.matmul(Vr, values, out=scratch)
-        np.matmul(scratch, Vy.T, out=out)
-        return out
-
-    def project(self, values, out, scratch=None):
-        """Convert nodal values to domain coefficients when the grid uses modal fields."""
-        if not self.modal_matrices:
-            np.copyto(out, values)
-            return out
-        if scratch is None:
-            scratch = np.empty_like(values)
-        Ir, Iy = self.modal_matrices[-2:]
-        np.matmul(Ir, values, out=scratch)
-        np.matmul(scratch, Iy.T, out=out)
-        return out
-
-    def differentiate(self, values, out, *, scratch=None, nodal=None):
-        """Write derivatives of a real or complex (r,y) field.
-
-        Modal grids need a scratch array to avoid allocation. Any nodal output must stay
-        separate from the input, scratch and derivative arrays.
-        """
-        if self.modal_matrices:
-            if scratch is None:
-                scratch = np.empty_like(values)
-            Vr, Vy, Dr, Drr, Dy, Dyy = self.modal_matrices[:6]
-            np.matmul(Vr, values, out=scratch)
-            if nodal is not None:
-                np.matmul(scratch, Vy.T, out=nodal)
-            np.matmul(scratch, Dy.T, out=out.dy)
-            np.matmul(scratch, Dyy.T, out=out.dyy)
-            np.matmul(Dr, values, out=scratch)
-            np.matmul(scratch, Vy.T, out=out.dr)
-            np.matmul(scratch, Dy.T, out=out.dry)
-            np.matmul(Drr, values, out=scratch)
-            np.matmul(scratch, Vy.T, out=out.drr)
-            return out
-        # Add connection terms later, when the metric is available
-        np.matmul(self.Dr, values, out=out.dr)
-        np.matmul(values, self.Dy.T, out=out.dy)
-        if self.Drr is None:
-            np.matmul(self.Dr, out.dr, out=out.drr)
-        else:
-            np.matmul(self.Drr, values, out=out.drr)
-        if self.Dyy is None:
-            np.matmul(out.dy, self.Dy.T, out=out.dyy)
-        else:
-            np.matmul(values, self.Dyy.T, out=out.dyy)
-        np.matmul(out.dr, self.Dy.T, out=out.dry)
-        if nodal is not None:
-            np.copyto(nodal, values)
-        return out
 
 
 def _chebyshev_basis(nodes):

@@ -12,7 +12,7 @@ import numpy as np
 from numba import njit
 from scipy.linalg import lu_factor
 from scipy.sparse import csc_matrix
-from scipy.sparse.linalg import spilu, splu
+from scipy.sparse.linalg import splu
 
 
 class LinearResult(NamedTuple):
@@ -75,40 +75,15 @@ class SparseLU(NamedTuple):
     complex_scratch: np.ndarray
 
     @classmethod
-    def from_matrix(cls, matrix, *, initial_fill=None, **options):
-        """Factor a sparse matrix with SuperLU and retain the permutations for later solves.
-
-        The initial_fill argument bounds the initial storage estimate as a multiple of the
-        number of nonzeros, and other options pass through to SuperLU.
-        """
+    def from_matrix(cls, matrix):
+        """Factor a sparse matrix and retain the permutations for repeated solves."""
         matrix = csc_matrix(matrix)
-        if initial_fill is None:
-            if 30 * matrix.nnz > np.iinfo(np.int32).max:
-                raise MemoryError(
-                    f"SuperLU estimates {30 * matrix.nnz:,} workspace entries for "
-                    f"{matrix.nnz:,} nonzeros. The 32-bit limit is {np.iinfo(np.int32).max:,}."
-                )
-            return cls.from_factor(splu(matrix, **options))
-        # SuperLU's 30*nnz reserve can overflow, so start NODROP from a smaller reserve
-        if not 1 <= initial_fill or initial_fill * matrix.nnz > np.iinfo(np.int32).max:
-            raise ValueError("The initial LU workspace must fit signed 32-bit indexing")
-        settings = dict(options.pop("options", {}))
-        settings.update(ILU_DropRule=0, ILU_DropTol=0, ILU_FillTol=0)
-        pivot = options.pop("diag_pivot_thresh", 1)
-        factor = spilu(
-            matrix,
-            drop_tol=0,
-            fill_factor=initial_fill,
-            drop_rule=0,
-            diag_pivot_thresh=pivot,
-            options=settings,
-            **options,
-        )
-        return cls.from_factor(factor)
-
-    @classmethod
-    def from_factor(cls, factor):
-        """Store a SuperLU factorization for repeated solves."""
+        if 30 * matrix.nnz > np.iinfo(np.int32).max:
+            raise MemoryError(
+                f"SuperLU estimates {30 * matrix.nnz:,} workspace entries for "
+                f"{matrix.nnz:,} nonzeros. The 32-bit limit is {np.iinfo(np.int32).max:,}."
+            )
+        factor = splu(matrix)
         lower, upper = factor.L.tocsr(), factor.U.tocsr()
         lower.sort_indices()
         upper.sort_indices()
@@ -285,7 +260,7 @@ def gmres_into(
     out,
     workspace,
     *,
-    precondition_into=None,
+    precondition_into,
     rtol=1e-6,
     atol=0.0,
     maxiter=200,
@@ -316,10 +291,7 @@ def gmres_into(
         count = 0
         breakdown = False
         for column in range(min(restart, maxiter - iterations)):
-            if precondition_into is None:
-                np.copyto(w.preconditioned, w.basis[column])
-            else:
-                precondition_into(w.basis[column], w.preconditioned)
+            precondition_into(w.basis[column], w.preconditioned)
             apply_into(w.preconditioned, w.product)
             original = _norm(w.product)
             next_norm = _orthogonalize(w.product, w.basis, w.hessenberg, column)
@@ -336,14 +308,10 @@ def gmres_into(
         updated = _gmres_update(
             w.hessenberg, w.projected, w.coefficients, w.basis, count, w.product
         )
-        if updated:
-            if precondition_into is None:
-                np.add(out, w.product, out=out)
-            else:
-                precondition_into(w.product, w.preconditioned)
-                np.add(out, w.preconditioned, out=out)
         if not updated:
             return LinearResult(False, iterations, residual, tolerance, "singular Krylov system")
+        precondition_into(w.product, w.preconditioned)
+        np.add(out, w.preconditioned, out=out)
         apply_into(out, w.product)
         residual = _difference_norm(rhs, w.product, w.residual)
         if residual <= tolerance:
@@ -361,7 +329,7 @@ def cg_into(
     out,
     workspace,
     *,
-    precondition_into=None,
+    precondition_into,
     rtol=1e-6,
     atol=0.0,
     maxiter=200,
@@ -377,10 +345,7 @@ def cg_into(
     residual = _difference_norm(rhs, w.product, w.residual)
     if residual <= tolerance:
         return LinearResult(True, 0, residual, tolerance, "residual tolerance")
-    if precondition_into is None:
-        np.copyto(w.preconditioned, w.residual)
-    else:
-        precondition_into(w.residual, w.preconditioned)
+    precondition_into(w.residual, w.preconditioned)
     np.copyto(w.direction, w.preconditioned)
     paired = _dot(w.residual, w.preconditioned)
     for iteration in range(1, maxiter + 1):
@@ -400,10 +365,7 @@ def cg_into(
             residual = _difference_norm(rhs, w.product, w.residual)
             if residual <= tolerance:
                 return LinearResult(True, iteration, residual, tolerance, "residual tolerance")
-        if precondition_into is None:
-            np.copyto(w.preconditioned, w.residual)
-        else:
-            precondition_into(w.residual, w.preconditioned)
+        precondition_into(w.residual, w.preconditioned)
         next_paired = _dot(w.residual, w.preconditioned)
         _cg_direction(w.preconditioned, w.direction, 0.0 if replace else next_paired / paired)
         paired = next_paired

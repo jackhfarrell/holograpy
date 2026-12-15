@@ -22,7 +22,7 @@ def reference_radial(grid, reference, parameters):
     nr = len(radius)
     values = np.zeros((8, nr, 1, 1))
     derivatives = np.zeros((8, 9, nr, 1, 1))
-    jets = MetricJets.workspace(nr, static=True)
+    jets = MetricJets.workspace(nr)
     tensors = StaticTensors.workspace(nr)
     connection = np.zeros((nr, 4, 4, 4))
     first = np.zeros((nr, 4, 4, 4, 4))
@@ -136,12 +136,10 @@ def evaluate_points(
     reference,
     reference_first,
     metric_out,
-    first_out,
     potential_out,
     volume_out,
     geometry=None,
     reference_polynomial=None,
-    harmonic=False,
 ):
     """Compute the tensors at each point, keeping the metric and its derivatives for the
     independent checks.
@@ -196,36 +194,20 @@ def evaluate_points(
                 reference[worker],
                 reference_first[worker],
             )
-        if harmonic:
-            _static_point_harmonic(
-                point,
-                *jets[:5],
-                jets.volume,
-                reference,
-                reference_first,
-                L,
-                coupling,
-                tensors,
-                tensor_scratch,
-                worker,
-                worker,
-            )
-        else:
-            _static_point_reduced(
-                point,
-                *jets[:5],
-                jets.volume,
-                reference,
-                reference_first,
-                L,
-                coupling,
-                tensors,
-                tensor_scratch,
-                worker,
-                worker,
-            )
+        _static_point_reduced(
+            point,
+            *jets[:5],
+            jets.volume,
+            reference,
+            reference_first,
+            L,
+            coupling,
+            tensors,
+            tensor_scratch,
+            worker,
+            worker,
+        )
         metric_out[point] = jets.metric[worker]
-        first_out[point] = jets.first[worker]
         potential_out[point] = jets.potential_first[worker]
         volume_out[point] = jets.volume[worker]
 
