@@ -1,271 +1,91 @@
-"""Compiled static Einstein–Maxwell equations for a rough strip.
-
-We keep the analytic metric derivatives in (r,x,y). Real and complex-step calls have
-separate buffers, but each call overwrites the result of the previous call of its kind.
-"""
-
-from dataclasses import replace
-from typing import NamedTuple
+"""Differentiate modal fields on one radial patch at a time."""
 
 import numpy as np
-from numba import get_num_threads
 
-from ._tensor_reference import BulkState
-from .grid import ScalarDerivatives3D
-from .pointwise import evaluate_points, evaluate_residual, reference_radial, reference_workspace
-from .reference import RNReference
-from .static_metric import MetricJets, MetricJetScratch
-from .static_tensors import StaticScratch, StaticTensors
+from . import layout
+from .pointwise import EquilibriumGeometry, evaluate_equilibrium_panel
 
 
-class MetricWorkspace(NamedTuple):
-    """Store nodal fields, derivatives and views of the metric arrays."""
+def allocate_derivative_panel(grid):
+    """Allocate a flat derivative buffer large enough for any single radial patch."""
+    largest = max(s.stop - s.start for s in grid.radial.patches)
+    return np.empty(
+        layout.FIELD_COUNT * layout.COMPONENT_COUNT * largest * len(grid.x) * len(grid.y)
+    )
 
-    nodal: np.ndarray
-    derivatives: tuple
-    derivative_values: np.ndarray
-    differentiation_scratch: np.ndarray
-    flat: MetricJets
-    shaped: MetricJets
-    jet_scratch: MetricJetScratch
 
-    @classmethod
-    def workspace(cls, grid, point_shape, dtype=float, *, streaming=False, field_dtype=None):
-        """Allocate fields on the nodal grid and metric arrays at the interior points.
+def differentiate_radial_patch(grid, coefficients, patch, storage):
+    """Evaluate the fields and derivatives in a contiguous slice of the panel buffer.
 
-        Each thread reuses one metric slot, and streaming also omits the metric outputs on the
-        full grid. Setting field_dtype stores the field derivatives at a different precision.
+    :param grid: Modal equilibrium grid.
+    :param coefficients: Modal fields on all patches.
+    :param patch: Radial slice to differentiate.
+    :param storage: Reusable real buffer for one panel.
+    :returns: View of the workspace indexed by field, derivative, r, x and y.
+    """
+    radial_count = patch.stop - patch.start
+    shape = (radial_count, len(grid.x), len(grid.y))
+    derivatives = storage[: layout.FIELD_COUNT * layout.COMPONENT_COUNT * np.prod(shape)].reshape(
+        layout.FIELD_COUNT, layout.COMPONENT_COUNT, *shape
+    )
+    scratch = np.empty(shape)
+    for field_coefficients, field in zip(coefficients[:, patch], derivatives):
+        grid.differentiate_into(
+            field_coefficients,
+            layout.ScalarDerivatives3D(*field[1:]),
+            scratch=scratch,
+            nodal=field[0],
+            patch=patch,
+        )
+    return derivatives
+
+
+class BulkOperator:
+    """Keep the affine reference fixed and recycle the two real derivative panels."""
+
+    def __init__(self, problem):
+        """Prepare the fixed reference and select rows away from patch joins."""
+        self.grid = grid = problem.grid
+        self.geometry = EquilibriumGeometry.from_problem(problem)
+        self.panels = []
+        # Matching replaces both copies of each join, but the audit still visits them
+        for patch in grid.radial.patches:
+            active = np.arange(int(patch.start > 0), patch.stop - patch.start - 1)
+            self.panels.append((patch, active))
+        self.transverse = np.delete(np.arange(len(grid.y)), grid.transverse.interfaces.ravel())
+        self.derivative_storage = allocate_derivative_panel(grid)
+        self.background_storage = None
+
+    def apply(self, fields, rows, iterate=None):
+        """Evaluate the bulk, wall and AdS rows patch by patch.
+
+        :param fields: Modal coefficients, or a perturbation for a Jacobian product.
+        :param rows: Output array for the assembled equations, excluding interface matching.
+        :param iterate: Linearization point, or ``None`` to evaluate the nonlinear residual.
         """
-        field_dtype = dtype if field_dtype is None else field_dtype
-        shape = (len(grid.r), len(grid.x), len(grid.y))
-        flat = MetricJets.workspace(get_num_threads(), dtype, static=True)
-        derivative_values = np.empty((8, 9, *shape), field_dtype)
-        if streaming:
-            shaped = MetricJets(
-                np.empty((0, 4, 4), dtype),
-                np.empty((0, 4, 4, 4), dtype),
-                np.empty(0, dtype),
-                np.empty((0, 4, 4), dtype),
-                np.empty(0, dtype),
-                np.empty(0, dtype),
+        grid = self.grid
+        if iterate is not None and self.background_storage is None:
+            self.background_storage = np.empty_like(self.derivative_storage)
+        for patch, active in self.panels:
+            derivatives = differentiate_radial_patch(grid, fields, patch, self.derivative_storage)
+            background_derivatives = (
+                None
+                if iterate is None
+                else differentiate_radial_patch(grid, iterate, patch, self.background_storage)
             )
-        else:
-            shaped = MetricJets(
-                np.empty((*point_shape, 4, 4), dtype),
-                np.empty((*point_shape, 4, 4, 4), dtype),
-                np.empty(0, dtype),
-                np.empty((*point_shape, 4, 4), dtype),
-                np.empty(0, dtype),
-                np.empty(point_shape, dtype),
+            panel = rows[:, patch]
+            panel_rows = panel if iterate is None else np.zeros(panel.shape, complex)
+            evaluate_equilibrium_panel(
+                self.geometry,
+                derivatives,
+                background_derivatives,
+                patch.start,
+                active,
+                self.transverse,
+                panel_rows,
             )
-        return cls(
-            np.empty((8, *shape), field_dtype),
-            tuple(ScalarDerivatives3D(*derivative_values[field]) for field in range(8)),
-            derivative_values,
-            np.empty(shape, field_dtype),
-            flat,
-            shaped,
-            MetricJetScratch.workspace(dtype),
-        )
-
-
-class DisplacementBulk:
-    """Reuse tensor buffers at a fixed mapped RN reference."""
-
-    def __init__(
-        self,
-        grid,
-        parameters,
-        *,
-        linearization=True,
-        harmonic_jvp=False,
-        streaming=False,
-        split_jvp=False,
-        metric_workspaces=None,
-    ):
-        if split_jvp and not (streaming and linearization):
-            raise ValueError("Split real jets require streaming linearization")
-        self.split_jvp = split_jvp
-        self.streaming = streaming
-        self.harmonic_jvp = harmonic_jvp
-        self.grid, self.parameters = grid, replace(parameters)
-        self.reference = RNReference.from_parameters(self.parameters)
-        self.point_shape = (len(grid.r[grid.interior]), len(grid.x), len(grid.y))
-        count = get_num_threads() if streaming else int(np.prod(self.point_shape))
-        self.real = StaticTensors.workspace(count)
-        self.complex = StaticTensors.workspace(count, complex) if linearization else None
-        self.real_scratch = StaticScratch.workspace()
-        self.complex_scratch = StaticScratch.workspace(complex) if linearization else None
-        if metric_workspaces is not None:
-            self.real_metric, self.complex_metric = metric_workspaces
-        else:
-            self.real_metric = MetricWorkspace.workspace(
-                grid, self.point_shape, streaming=streaming
-            )
-            self.complex_metric = (
-                MetricWorkspace.workspace(
-                    grid,
-                    self.point_shape,
-                    complex,
-                    streaming=streaming,
-                    field_dtype=float if split_jvp else complex,
-                )
-                if linearization
-                else None
-            )
-        self.radial_start = grid.interior.indices(len(grid.r))[0]
-        self.height_second, self.height_third = np.empty_like(grid.h), np.empty_like(grid.h)
-        np.matmul(grid.Dx, grid.dh, out=self.height_second)
-        np.matmul(grid.Dx, self.height_second, out=self.height_third)
-        self.real_state = None if streaming else self._state(self.real_metric, self.real)
-        self.complex_state = (
-            self._state(self.complex_metric, self.complex)
-            if linearization and not streaming
-            else None
-        )
-        self.geometry = None
-        self.reference_polynomial = None
-        if getattr(grid, "warp_roughness", False):
-            from .warped import height_jets
-
-            self.geometry = height_jets(grid, self.reference.zh)
-        self.radial_reference, self.radial_first = reference_radial(
-            grid, self.reference, self.parameters
-        )
-        if self.geometry is not None:
-            from .warped import reference_polynomials
-
-            self.reference_polynomial = reference_polynomials(
-                self.radial_reference, self.radial_first, self.geometry, grid.r
-            )
-        self.reference_work = reference_workspace()
-        self.complex_reference_work = reference_workspace() if linearization else None
-
-    def evaluate(self, fields):
-        """Evaluate the fields against the fixed reference metric.
-
-        The next call with the same scalar type overwrites the returned tensors, and complex
-        fields require linearization buffers.
-        """
-        if np.iscomplexobj(fields) and self.complex is None:
-            raise ValueError("Complex evaluations require linearization workspaces")
-        self._metric_derivatives(fields)
-        return self.complex_state if np.iscomplexobj(fields) else self.real_state
-
-    def _state(self, workspace, tensors):
-        shape, jets = self.point_shape, workspace.shaped
-        return BulkState(
-            jets.metric,
-            tensors.inverse.reshape(*shape, 4, 4),
-            jets.first,
-            tensors.connection.reshape(*shape, 4, 4, 4),
-            tensors.deturck.reshape(*shape, 4),
-            tensors.einstein.reshape(*shape, 4, 4),
-            tensors.deturck_term.reshape(*shape, 4, 4),
-            tensors.maxwell.reshape(shape),
-            jets.potential_first,
-        )
-
-    def residual_into(self, fields, rows):
-        """Fill the bulk and boundary rows."""
-        if not self.streaming:
-            raise ValueError("Use a streaming workspace for direct residual assembly")
-        self._metric_derivatives(fields, rows=rows)
-        return rows
-
-    def differentiate_fields(self, fields, *, workspace=None):
-        """Evaluate nodal fields and their derivatives."""
-        if workspace is None:
-            workspace = self.complex_metric if np.iscomplexobj(fields) else self.real_metric
-        for value, derivative, nodal in zip(fields, workspace.derivatives, workspace.nodal):
-            self.grid.differentiate_into(
-                value, derivative, scratch=workspace.differentiation_scratch, nodal=nodal
-            )
-        return workspace
-
-    def linearized_residual_into(self, direction, rows):
-        """Add the imaginary direction to the real metric derivatives at each point."""
-        if not self.split_jvp:
-            raise ValueError("Construct with split_jvp=True for separate real jets")
-        self.differentiate_fields(direction, workspace=self.complex_metric)
-        self._evaluate_streamed(self.complex_metric, rows, background=self.real_metric)
-
-    def freeze_linearization(self, fields):
-        """Cache the real background for split Jacobian products."""
-        self.differentiate_fields(fields)
-
-    def _evaluate_streamed(self, workspace, rows, *, background=None):
-        p, reference, grid = self.parameters, self.reference, self.grid
-        is_complex = np.iscomplexobj(rows)
-        refs = self.complex_reference_work if is_complex else self.reference_work
-        evaluate_residual(
-            grid.r,
-            grid.y,
-            grid.h,
-            grid.dh,
-            self.height_second,
-            self.height_third,
-            workspace.nodal,
-            workspace.derivative_values,
-            self.radial_start,
-            reference.zh,
-            reference.Q2,
-            p.mu,
-            p.L,
-            p.kappa2 / p.gF2,
-            workspace.flat,
-            workspace.jet_scratch,
-            self.complex if is_complex else self.real,
-            self.complex_scratch if is_complex else self.real_scratch,
-            self.radial_reference,
-            self.radial_first,
-            *refs,
-            grid.half,
-            rows,
-            self.geometry,
-            self.reference_polynomial,
-            None if background is None else background.nodal,
-            None if background is None else background.derivative_values,
-        )
-
-    def _metric_derivatives(self, fields, rows=None):
-        workspace = self.differentiate_fields(fields)
-        p, reference, grid = self.parameters, self.reference, self.grid
-        tensors = self.complex if np.iscomplexobj(fields) else self.real
-        scratch = self.complex_scratch if np.iscomplexobj(fields) else self.real_scratch
-        refs = self.complex_reference_work if np.iscomplexobj(fields) else self.reference_work
-        shaped = workspace.shaped
-        if self.streaming:
-            self._evaluate_streamed(workspace, rows)
-            return shaped
-        evaluate_points(
-            grid.r,
-            grid.y,
-            grid.h,
-            grid.dh,
-            self.height_second,
-            self.height_third,
-            workspace.nodal,
-            workspace.derivative_values,
-            self.radial_start,
-            reference.zh,
-            reference.Q2,
-            p.mu,
-            p.L,
-            p.kappa2 / p.gF2,
-            workspace.flat,
-            workspace.jet_scratch,
-            tensors,
-            scratch,
-            self.radial_reference,
-            self.radial_first,
-            *refs,
-            shaped.metric.reshape(-1, 4, 4),
-            shaped.first.reshape(-1, 4, 4, 4),
-            shaped.potential_first.reshape(-1, 4, 4),
-            shaped.volume.ravel(),
-            self.geometry,
-            self.reference_polynomial,
-            self.harmonic_jvp and np.iscomplexobj(fields),
-        )
-        return shaped
+            if iterate is not None:
+                np.multiply(panel_rows.imag, layout.INVERSE_STEP, out=panel)
+        rows[:, -1] = derivatives[:, 0, -1]
+        for field in layout.RADIAL_SHIFTS:
+            rows[field, -1] /= self.geometry.zh

@@ -21,6 +21,7 @@ class Parameters:
     kw: float = 0.0
 
     def __post_init__(self):
+        """Convert physical inputs to Python floats for scalar arithmetic with jets."""
         # NumPy scalar multiplication tries to unpack the tensor derivative tuples
         for scale in fields(self):
             setattr(self, scale.name, float(getattr(self, scale.name)))

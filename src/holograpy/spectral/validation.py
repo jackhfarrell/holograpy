@@ -1,145 +1,124 @@
-"""Check the original equations independently of the rows used in Newton."""
+"""Check every physical point while keeping only a few radial rows in memory."""
 
 import numpy as np
+from scipy import fft
 
-from .equilibrium import ChannelProblem, Fields
+from ._bulk import allocate_derivative_panel, differentiate_radial_patch
+from .equilibrium import Fields
 from .grid import make_grid, transfer_fields
 from .horizon import audit as horizon_audit
+from .pointwise import EquilibriumGeometry, PhysicalTensors, evaluate_equilibrium_panel
+from .reference import BackgroundData
 
 
-def physical_diagnostics(problem, fields, *, wall_stress=None):
-    """Measure the largest component of each defect in an orthonormal frame, so that
-    components of opposite sign cannot cancel.
+def _physical_defects(grid, parameters, first, tensors, shape, wall_stress):
+    """Measure each component in an orthonormal frame before taking maxima.
 
-    If wall_stress is omitted, we compute the scalar stress on each wall from the fields.
+    :param grid: Modal equilibrium grid.
+    :param parameters: Physical sources and couplings.
+    :param first: Global radial index of the first row.
+    :param tensors: Ungauged physical tensors on the current batch.
+    :param shape: Batch dimensions in (r, x, y) order.
+    :param wall_stress: Covariant scalar stresses keyed by wall index.
+    :returns: Dimensionless maxima and locations of the Einstein and gauge peaks.
     """
-    state, p = problem.physical_state(fields), problem.parameters
-    g, E = state.metric, state.einstein
-    frame = np.zeros_like(g)
-    frame[..., 0, 0] = 1 / np.sqrt(-g[..., 0, 0])
-    frame[..., 1:, 1:] = np.linalg.inv(np.linalg.cholesky(g[..., 1:, 1:]))
-    original = frame @ E @ frame.swapaxes(-1, -2)
-    norms = p.L**2 * np.max(abs(original), axis=(-2, -1))
-    xi = p.L * np.sqrt(
-        np.maximum(0, np.einsum("...a,...ab,...b->...", state.deturck, g, state.deturck))
+    metric = tensors.metric.reshape(*shape, 4, 4)
+    potential = tensors.electric.reshape(*shape, 4)
+    volume = tensors.volume.reshape(shape)
+    einstein_tensor = tensors.einstein.reshape(*shape, 4, 4)
+    inverse = tensors.inverse.reshape(*shape, 4, 4)
+    connection = tensors.connection.reshape(*shape, 4, 4, 4)
+    deturck = tensors.deturck.reshape(*shape, 4)
+    frame = np.zeros_like(metric)
+    frame[..., 0, 0] = 1 / np.sqrt(-metric[..., 0, 0])
+    frame[..., 1:, 1:] = np.linalg.inv(np.linalg.cholesky(metric[..., 1:, 1:]))
+    original = frame @ einstein_tensor @ frame.swapaxes(-1, -2)
+    norms = parameters.L**2 * np.max(abs(original), axis=(-2, -1))
+    deturck_norm = parameters.L * np.sqrt(
+        np.maximum(0, np.einsum("...a,...ab,...b->...", deturck, metric, deturck))
     )
-    volume = problem.diagnostic_volume
-    field_scale = max(abs(p.mu), p.T)
-    maxwell = p.L**2 * np.sqrt(-g[..., 0, 0]) * abs(state.maxwell) / volume / field_scale
+    field_scale = max(abs(parameters.mu), parameters.T)
+    maxwell = (
+        parameters.L**2
+        * np.sqrt(-metric[..., 0, 0])
+        * abs(tensors.maxwell.reshape(shape))
+        / volume
+        / field_scale
+    )
     wall_error, insulation = 0.0, 0.0
-    if wall_stress is None and p.kw:
-        from .wall_axion import wall_solutions
-
-        wall_stress = {j: wall.covariant_stress[:-1] for j, wall in wall_solutions(problem, fields)}
-    for j in (0, -1):
-        h = g[:, :, j, :3, :3]
-        basis = np.zeros_like(h)
-        basis[..., 0, 0] = 1 / np.sqrt(-h[..., 0, 0])
-        basis[..., 1:, 1:] = np.linalg.inv(np.linalg.cholesky(h[..., 1:, 1:]))
-        normal = 1 / np.sqrt(state.inverse[:, :, j, 3, 3])
-        K = -normal[..., None, None] * state.connection[:, :, j, 3, :3, :3]
-        if wall_stress is not None and j in wall_stress:
-            K = (-K if j == 0 else K) - wall_stress[j]
-        proper = basis @ K @ basis.swapaxes(-1, -2)
-        wall_error = max(wall_error, float(p.L * np.max(abs(proper))))
-        flux = np.sum(
-            state.inverse[:, :, j, 3, 1:] * state.potential_first[:, :, j, 1:, 0], axis=-1
-        )
-        flux *= normal * state.inverse[:, :, j, 0, 0]
+    for side in (0, -1):
+        wall_metric = metric[:, :, side, :3, :3]
+        basis = np.zeros_like(wall_metric)
+        basis[..., 0, 0] = 1 / np.sqrt(-wall_metric[..., 0, 0])
+        basis[..., 1:, 1:] = np.linalg.inv(np.linalg.cholesky(wall_metric[..., 1:, 1:]))
+        normal = 1 / np.sqrt(inverse[:, :, side, 3, 3])
+        extrinsic_curvature = -normal[..., None, None] * connection[:, :, side, 3, :3, :3]
+        if side in wall_stress:
+            extrinsic_curvature = (
+                -extrinsic_curvature if side == 0 else extrinsic_curvature
+            ) - wall_stress[side]
+        proper = basis @ extrinsic_curvature @ basis.swapaxes(-1, -2)
+        wall_error = max(wall_error, float(parameters.L * np.max(abs(proper))))
+        flux = np.sum(inverse[:, :, side, 3, 1:] * potential[:, :, side, 1:], axis=-1)
+        flux *= normal * inverse[:, :, side, 0, 0]
         insulation = max(
-            insulation, float(np.max(p.L * np.sqrt(-h[..., 0, 0]) * abs(flux) / field_scale))
+            insulation,
+            float(
+                np.max(parameters.L * np.sqrt(-wall_metric[..., 0, 0]) * abs(flux) / field_scale)
+            ),
         )
     peak = np.unravel_index(np.argmax(norms), norms.shape)
-    gauge_peak = np.unravel_index(np.argmax(xi), xi.shape)
+    gauge_peak = np.unravel_index(np.argmax(deturck_norm), deturck_norm.shape)
     return dict(
         einstein_max=float(norms.max()),
-        deturck_max=float(xi.max()),
+        deturck_max=float(deturck_norm.max()),
         maxwell_max=float(maxwell.max()),
         junction_max=wall_error,
         insulation_max=insulation,
         einstein_peak=[
-            float(problem.grid.r[peak[0]]),
-            float(problem.grid.x[peak[1]]),
-            float(problem.grid.y[peak[2]]),
+            float(grid.r[first + peak[0]]),
+            float(grid.x[peak[1]]),
+            float(grid.y[peak[2]]),
         ],
         deturck_peak=[
-            float(problem.grid.r[gauge_peak[0]]),
-            float(problem.grid.x[gauge_peak[1]]),
-            float(problem.grid.y[gauge_peak[2]]),
+            float(grid.r[first + gauge_peak[0]]),
+            float(grid.x[gauge_peak[1]]),
+            float(grid.y[gauge_peak[2]]),
         ],
     )
 
 
-def refined_grid(grid, *, increment=4, longitudinal=True, bisect=False):
-    """Raise the polynomial order on every patch without changing the walls.
+def refined_grid(grid, *, increment=4):
+    """Raise the order on every patch and refine the Fourier grid.
 
-    By default, we also refine in x, and bisect splits the patches near the corners as well.
+    :param grid: Modal equilibrium grid.
+    :param increment: Polynomial order added to each patch.
+    :returns: Grid with the same geometry and more collocation points.
     """
-    c = grid.channel
-    ro, rb = list(c.radial_intervals), list(c.radial_breaks)
-    transverse = grid.full_channel
-    yo, yb = list(transverse.transverse_intervals), list(transverse.transverse_breaks)
-    if bisect:
-        middle = rb[-1] - (rb[-1] - rb[-2]) / 10
-        rb.insert(-1, middle)
-        ro.append(ro[-1])
-        for side in (len(yb) - 2, 0):
-            middle = (
-                yb[side] + (yb[side + 1] - yb[side]) / 10
-                if side == 0
-                else yb[side + 1] - (yb[side + 1] - yb[side]) / 10
-            )
-            yb.insert(side + 1, middle)
-            yo.insert(side + 1, yo[side])
-        ro[0] += 8
-        for k in range(len(yo)):
-            if yb[k] <= 0 <= yb[k + 1]:
-                yo[k] += 4
-    ro = tuple(n + increment for n in ro)
-    yo = tuple(n + increment for n in yo)
     return make_grid(
-        ro,
-        tuple(rb),
-        yo,
-        tuple(yb),
-        2 * len(grid.x) - 1 if longitudinal else len(grid.x),
+        tuple(n + increment for n in grid.radial.orders),
+        grid.radial.breaks,
+        tuple(n + increment for n in grid.transverse_orders),
+        grid.transverse_breaks,
+        2 * len(grid.x) - 1,
         length=grid.length,
         width=grid.width,
         half=grid.half,
-        width_cosines=getattr(grid, "width_cosines", ()),
-        width_sines=getattr(grid, "width_sines", ()),
-        warp_roughness=getattr(grid, "warp_roughness", False),
-        center_cosines=getattr(grid, "center_cosines", ()),
-        center_sines=getattr(grid, "center_sines", ()),
+        width_cosines=grid.width_cosines,
+        width_sines=grid.width_sines,
+        warp_roughness=grid.warp_roughness,
+        center_cosines=grid.center_cosines,
+        center_sines=grid.center_sines,
     )
-
-
-def diagnose(problem, fields, *, dense=True):
-    """Check the original equations in the bulk and at the regular horizon.
-    With dense=True, we interpolate the same fields onto a finer grid and
-    repeat both checks there without solving again.
-    """
-    report = dict(
-        solved=physical_diagnostics(problem, fields), horizon=horizon_audit(problem, fields)
-    )
-    modes = np.fft.rfft(fields.bulk, axis=2)
-    report["fourier_relative_tail"] = float(
-        np.max(abs(modes[:, :, -2:])) / max(float(np.max(abs(modes))), 1e-30)
-    )
-    if dense:
-        independent = refined_grid(problem.grid, increment=3)
-        coefficients = transfer_fields(problem.grid, fields.bulk, independent)
-        dense_problem = ChannelProblem(independent, problem.parameters, linearization=False)
-        report["dense"] = physical_diagnostics(dense_problem, Fields(coefficients))
-        report["dense_horizon"] = horizon_audit(dense_problem, Fields(coefficients))
-    report["accepted_background"] = background_accepted(report)
-    return report
 
 
 def background_accepted(report, *, equation=1e-3, gauge=1e-4):
     """Require the bulk and horizon checks to pass on both grids.
 
-    The DeTurck vector has its own tolerance, gauge, while the other defects use equation.
+    :param report: Diagnostics on the original and enriched grids.
+    :param equation: Bound on the field and boundary defects.
+    :param gauge: Bound on the DeTurck norm.
+    :returns: True when every required check is present, finite and within tolerance.
     """
     for key in ("solved", "dense", "horizon", "dense_horizon"):
         if key not in report:
@@ -154,3 +133,83 @@ def background_accepted(report, *, equation=1e-3, gauge=1e-4):
             if name in row and (not np.isfinite(row[name]) or row[name] > equation):
                 return False
     return True
+
+
+def physical_diagnostics(problem, fields, *, radial_rows=4):
+    """Evaluate the original field equations a few radial rows at a time.
+
+    :param problem: Equilibrium specifying the channel geometry, sources and reference brane.
+    :param fields: Equilibrium fields in the modal basis.
+    :param radial_rows: Maximum number of radial rows per tensor batch.
+    :returns: Largest bulk and wall defects with locations of the Einstein and gauge peaks.
+    """
+    grid, parameters = problem.grid, problem.parameters
+    geometry = EquilibriumGeometry.from_problem(problem)
+    # Keep the compiled row type fixed, without materializing any Newton residuals
+    no_rows = np.empty((0, 0, 0, 0))
+    patches = grid.radial.patches
+    nx, ny = len(grid.x), len(grid.y)
+    storage = allocate_derivative_panel(grid)
+    stresses = {}
+    if parameters.kw:
+        from .wall_axion import wall_solutions
+
+        stresses = {side: wall.covariant_stress for side, wall in wall_solutions(problem, fields)}
+    report = {}
+    for panel in patches:
+        derivatives = differentiate_radial_patch(grid, fields.bulk, panel, storage)
+        stop = min(panel.stop, len(grid.r) - 1)
+        for first in range(panel.start, stop, radial_rows):
+            last = min(stop, first + radial_rows)
+            shape = (last - first, nx, ny)
+            tensors = PhysicalTensors.allocate((last - first) * nx * ny)
+            indices = np.arange(first - panel.start, last - panel.start)
+            evaluate_equilibrium_panel(
+                geometry, derivatives, None, panel.start, indices, np.arange(ny), no_rows, tensors
+            )
+            panel_defects = _physical_defects(
+                grid,
+                parameters,
+                first,
+                tensors,
+                shape,
+                {side: stress[first:last] for side, stress in stresses.items()},
+            )
+            if not report:
+                report = panel_defects
+            else:
+                for key, value in panel_defects.items():
+                    if key.endswith("_peak"):
+                        continue
+                    if not np.isfinite(value) or value > report[key]:
+                        report[key] = value
+                        peak = key.removesuffix("_max") + "_peak"
+                        if peak in panel_defects:
+                            report[peak] = panel_defects[peak]
+            del tensors
+    return report
+
+
+def diagnose(problem, fields):
+    """Check the bulk and horizon equations on the solve grid and between its nodes.
+
+    :param problem: Equilibrium specifying the channel geometry, sources and reference brane.
+    :param fields: Equilibrium fields in the modal basis.
+    :returns: Bulk and horizon diagnostics on both grids and the combined physical decision.
+    """
+    report = dict(
+        solved=physical_diagnostics(problem, fields, radial_rows=2),
+        horizon=horizon_audit(problem, fields),
+    )
+    modes = fft.rfft(fields.bulk, axis=2)
+    report["fourier_relative_tail"] = float(
+        np.max(abs(modes[:, :, -2:])) / max(np.max(abs(modes)), 1e-30)
+    )
+    del modes
+    grid = refined_grid(problem.grid, increment=3)
+    values = Fields(transfer_fields(problem.grid, fields.bulk, grid))
+    independent = BackgroundData(grid, problem.parameters, problem.reference)
+    report["dense"] = physical_diagnostics(independent, values, radial_rows=2)
+    report["dense_horizon"] = horizon_audit(independent, values)
+    report["accepted_background"] = background_accepted(report)
+    return report

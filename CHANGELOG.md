@@ -1,14 +1,22 @@
 # Changelog
 
+## 0.2.0
+
+`Background.mean_charge_density()` now reports the conserved charge in one period of an accepted equilibrium, divided by the period times the mean channel width. The new [numerical methods guide](docs/numerics.md) explains how the solvers compute the equilibrium and currents, and how to check the spatial resolution of the resulting profiles.
+
+### Upgrading from 0.1.0
+
+- Solved and loaded backgrounds now have read-only coefficients and Newton histories. For ordinary continuation, pass the background or checkpoint directly as `seed`. To modify the fields first, call `seed = background.editable_copy()`, edit `seed.fields.bulk`, then solve again with `seed=seed`. The copy carries no prior acceptance record.
+- If you access a transport grid directly, replace `grid.r` and `grid.Dr` with `grid.rho` and `grid.D_rho`, since transport uses the squared radius. The equilibrium grid still uses `background.grid.r`, and both boundary current results still expose `rho`.
+- Newton callbacks now run only after accepted steps and report the updated residual, while the corresponding history row records the residual before the step. Both solvers count Krylov directions across all cycles, where the old recycled solver counted Jacobian products. Existing checkpoints retain their recorded counts.
+
+### Solvers and diagnostics
+
+- With `recycled=True`, SciPy LGMRES now retains up to three correction directions between cycles and Newton steps. Both Newton solvers use double precision.
+- Failed Newton attempts have zero damping in `Background.history`, and `diagnostics["root_reason"]` records why the solve stopped. An empty history has shape `(0, 5)`, including when an older checkpoint omits it or stores an empty vector.
+- The equilibrium solver evaluates the metric and Einstein–Maxwell equations together on each radial patch. It builds the planar preconditioner only when a Newton correction is needed and shares factorizations across nearby high Fourier modes on large grids.
+- The horizon and bulk transport solves are separate, with a common reconstruction of Cartesian boundary currents for neutral and charged channels.
+
 ## 0.1.0
 
-First release. It solves the same equations as the version used for arXiv:2612.02626 (commit `8f8962a`), and checkpoints written by that version load unchanged.
-
-Changes since that commit:
-
-- Add `hp.neutral_current` and `hp.charged_current`, which solve through the bulk for the local currents at the AdS boundary.
-- Rename `hp.fixed_current` to `hp.driven_current`. The old name remains as an alias, so the paper scripts keep working.
-- `hp.horizon_transport` returns its profiles as a named tuple with fields `unit_velocity_flux` and `unit_electric_flux`.
-- Remove the finite-element horizon solver (`hp.HorizonElements`, `hp.horizon_power`, and `hp.audit_horizon`), which served only as a cross-check of `hp.driven_current`.
-- Remove unused internal discretizations (nodal grids, Fourier dealiasing, and the analytic corner lift). Nothing in the public API reached them, and the package no longer compiles C++ at run time.
-- Release under the MIT license.
+Initial release with periodic Einstein–Maxwell channel equilibria and electric and heat transport at the horizon and the AdS boundary.

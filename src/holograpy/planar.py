@@ -5,22 +5,30 @@ from math import pi
 import numpy as np
 from scipy.integrate import solve_ivp
 
+from holograpy.spectral import layout
 from holograpy.spectral.equilibrium import ChannelProblem, Fields
 from holograpy.spectral.grid import make_grid
 from holograpy.spectral.parameters import Parameters
+from holograpy.spectral.reference import BackgroundData
 
-FIELDS = (0, 1, 2, 3, 4, 7)
+PLANAR_FIELDS = (layout.THETA, layout.LOG_Z, layout.LOG_X, layout.LOG_Y, layout.U, layout.LOG_V)
 
 
 def planar_response(
     wave, orders=(20, 16, 12), chemical_potential=0.5, *, audit=False, radial=False
 ):
-    """Response to one sinusoidal boundary perturbation, uniform across the channel.
+    """Compute the response to one sinusoidal perturbation, uniform across the strip.
 
-    Here wave is q/T and chemical_potential is mu/T, and the horizon metric and charge
-    responses give the viscous and electrical contributions to S/eta. Setting radial=True
-    keeps the radial coefficients, while audit=True checks the equations between collocation
-    points.
+    The horizon metric and proper charge modulations determine the viscous and
+    electrical contributions to S/eta, respectively.
+
+    :param wave: Wave number divided by temperature.
+    :param orders: Polynomial orders on the three radial patches.
+    :param chemical_potential: Chemical potential divided by temperature.
+    :param audit: Check the linearized solution on an enriched grid.
+    :param radial: Include the response coefficients on each radial patch.
+    :returns: Horizon response, stress contributions and residual, with any requested radial data
+        and audit.
     """
     grid = make_grid(
         orders,
@@ -31,101 +39,106 @@ def planar_response(
         length=2 * pi / wave,
         width=1,
     )
-    p = Parameters(T=1, mu=chemical_potential, W=1)
-    problem = ChannelProblem(grid, p, split_jvp=True)
-    problem.set_linearization(Fields.zeros(grid))
-    fields = FIELDS if chemical_potential else FIELDS[:-1]
+    parameters = Parameters(T=1, mu=chemical_potential, W=1)
+    problem = ChannelProblem(grid, parameters)
+    problem.set_linearization(Fields.zeros(grid).bulk)
+    fields = PLANAR_FIELDS if chemical_potential else PLANAR_FIELDS[:-1]
     phase = wave * grid.x
-    basis = np.array([np.sin(phase) if index == 4 else np.cos(phase) for index in fields])
+    basis = np.array([np.sin(phase) if index == layout.U else np.cos(phase) for index in fields])
     projection = basis / (len(phase) / 2)
-    n = len(grid.r)
-    linear = np.empty((len(fields) * n, len(fields) * n))
+    radial_count = len(grid.r)
+    jacobian = np.empty((len(fields) * radial_count, len(fields) * radial_count))
     direction = np.zeros(problem.bulk_shape)
     residual = np.empty(problem.bulk_shape)
     # The response is uniform in y, so one transverse mode and the midplane rows suffice
     for j, field in enumerate(fields):
-        for r in range(n):
+        for r in range(radial_count):
             direction[field, r, :, 0] = basis[j]
             problem.jvp_into(direction.ravel(), residual.ravel())
             midplane = residual[list(fields), :, :, 1]
-            linear[:, j * n + r] = np.einsum("frx,fx->fr", midplane, projection).ravel()
+            jacobian[:, j * radial_count + r] = np.einsum(
+                "frx,fx->fr", midplane, projection
+            ).ravel()
             direction[field, r, :, 0] = 0
 
-    source = np.zeros((len(fields), n))
+    source = np.zeros((len(fields), radial_count))
     # Put the boundary metric in the reference so we can use the clean Jacobian
     # The reference leaves a term proportional to q² cos(qx) in the xx and yy rows
-    bulk_rows = np.ones(n, dtype=bool)
+    bulk_rows = np.ones(radial_count, dtype=bool)
     bulk_rows[-1] = False
-    bulk_rows[np.ravel(grid.radial_interfaces)] = False
-    for field in (2, 3):
+    bulk_rows[np.ravel(grid.radial.interfaces)] = False
+    for field in (layout.LOG_X, layout.LOG_Y):
         source[fields.index(field), bulk_rows] = (
             -(wave**2) * (problem.reference.zh * (1 - grid.r[bulk_rows] ** 2)) ** 2
         )
-    response = np.linalg.solve(linear, source.ravel()).reshape(source.shape)
+    response = np.linalg.solve(jacobian, source.ravel()).reshape(source.shape)
     for j, field in enumerate(fields):
         direction[field, :, :, 0] = response[j, :, None] * basis[j]
     # The horizon metric and charge modulations set the viscous and electrical parts of the stress
     trace = grid.horizon_values(direction, axis=1)
-    h = 2 + float(projection[fields.index(3)] @ trace[3, :, 1])
-    b = (
-        float(projection[fields.index(7)] @ (trace[7, :, 1] - trace[1, :, 1]))
+    horizon_metric = 2 + float(projection[fields.index(layout.LOG_Y)] @ trace[layout.LOG_Y, :, 1])
+    proper_charge = (
+        float(
+            projection[fields.index(layout.LOG_V)]
+            @ (trace[layout.LOG_V, :, 1] - trace[layout.LOG_Z, :, 1])
+        )
         if chemical_potential
         else 0.0
     )
     zh = problem.reference.zh
-    eta = (p.L / zh) ** 2 / (2 * p.kappa2)
-    rho = p.mu / (p.gF2 * zh)
-    viscous = eta * h**2
-    electric = p.gF2 * rho**2 * (b / wave) ** 2
+    viscosity = (parameters.L / zh) ** 2 / (2 * parameters.kappa2)
+    charge_density = parameters.mu / (parameters.gF2 * zh)
+    viscous = viscosity * horizon_metric**2
+    electric = parameters.gF2 * charge_density**2 * (proper_charge / wave) ** 2
     problem.jvp_into(direction.ravel(), residual.ravel())
     mismatch = residual[list(fields), :, :, 1] - source[:, :, None] * basis[:, None, :]
     result = dict(
         q_over_T=wave,
-        horizon_metric=h,
-        horizon_proper_charge=b,
-        S_over_eta=(viscous + electric) / eta,
-        S_viscous_over_eta=viscous / eta,
-        S_electric_over_eta=electric / eta,
+        horizon_metric=horizon_metric,
+        horizon_proper_charge=proper_charge,
+        S_over_eta=(viscous + electric) / viscosity,
+        S_viscous_over_eta=viscous / viscosity,
+        S_electric_over_eta=electric / viscosity,
         residual_max=float(np.abs(mismatch).max()),
     )
     if audit:
         result["enriched_audit"] = audit_response(problem, direction)
     if radial:
         if not chemical_potential:
-            response = np.vstack((response, np.zeros(n)))
+            response = np.vstack((response, np.zeros(radial_count)))
         result["radial_response"] = tuple(
-            (1 - hi, 1 - lo, response[:, patch.start - 1 : patch.stop - 1].T.copy())
+            (1 - hi, 1 - lo, response[:, patch].T.copy())
             for patch, lo, hi in zip(
-                grid.channel.radial_patches,
-                grid.channel.radial_breaks[:-1],
-                grid.channel.radial_breaks[1:],
+                grid.radial.patches,
+                grid.radial.breaks[:-1],
+                grid.radial.breaks[1:],
             )
         )
     return result
 
 
 def audit_response(problem, direction):
-    """Check the first-order solution on a finer grid at two perturbation amplitudes."""
-    from types import SimpleNamespace
+    """Check the first-order solution on a finer grid at two perturbation amplitudes.
 
-    from holograpy.spectral.chunked_validation import physical_diagnostics_chunked
+    :param problem: Planar equilibrium defining the linearization.
+    :param direction: Modal response excluding the imposed boundary deformation.
+    :returns: Einstein, Maxwell and matched gauge defects at each amplitude.
+    """
     from holograpy.spectral.grid import transfer_fields
-    from holograpy.spectral.validation import refined_grid
+    from holograpy.spectral.validation import physical_diagnostics, refined_grid
 
     grid = refined_grid(problem.grid)
-    enriched = SimpleNamespace(
-        grid=grid, parameters=problem.parameters, reference=problem.reference
-    )
+    enriched = BackgroundData(grid, problem.parameters, problem.reference)
     remainder = transfer_fields(problem.grid, direction, grid)
     full = remainder.copy()
     phase = 2 * pi * grid.x / grid.length
-    for patch in grid.channel.radial_patches:
-        full[3, max(0, patch.start - 1), :, 0] += 2 * np.cos(phase)
+    for patch in grid.radial.patches:
+        full[layout.LOG_Y, patch.start, :, 0] += 2 * np.cos(phase)
 
     audits = []
     for amplitude in (1e-4, 1e-6):
-        actual = physical_diagnostics_chunked(enriched, Fields(amplitude * full))
-        flat_gauge = physical_diagnostics_chunked(enriched, Fields(amplitude * remainder))
+        actual = physical_diagnostics(enriched, Fields(amplitude * full))
+        flat_gauge = physical_diagnostics(enriched, Fields(amplitude * remainder))
         audits.append(
             dict(
                 amplitude=amplitude,
@@ -138,41 +151,48 @@ def audit_response(problem, direction):
 
 
 def neutral_profile(q, depth=None):
-    """Transverse metric response at fixed redshift for a neutral brane.
+    """Compute the neutral metric response at fixed redshift.
 
-    The wave number q is in thermal units and u = z/z_h. Dividing the Kovtun–Starinets field
-    by (2+u**3)/2 gives unit response at the boundary and tau(q) at the horizon, so omitting
-    depth returns tau(q) alone.
+    With u = z/z_h, dividing the Kovtun–Starinets field by (2 + u³)/2 gives the
+    response normalized to unity at the boundary and to tau(q) at the horizon.
+
+    :param q: One or more wave numbers in units of temperature.
+    :param depth: Optional samples of z divided by the horizon depth, from zero to one.
+    :returns: Horizon amplitudes, or normalized profiles indexed by wave number and depth.
+    :raises RuntimeError: If integration of the master equation fails.
     """
-    wave = (np.atleast_1d(q) * (3 / (4 * pi))) ** 2
+    wave_number_squared = (np.atleast_1d(q) * (3 / (4 * pi))) ** 2
 
-    def master(u, state):
-        z, dz = state.reshape(2, -1)
-        f = 1 - u**3
-        a = (1 - 3 * ((2 * f - 1) * f + 3) / ((f + 3) * f)) / u
-        b = (9 * u**4 / (f + 3) - wave) / f
-        return np.r_[dz, -a * dz - b * z]
+    def master_equation(u, state):
+        """Write the master equation as a first-order system."""
+        amplitude, derivative = state.reshape(2, -1)
+        blackening = 1 - u**3
+        derivative_weight = (
+            1 - 3 * ((2 * blackening - 1) * blackening + 3) / ((blackening + 3) * blackening)
+        ) / u
+        amplitude_weight = (9 * u**4 / (blackening + 3) - wave_number_squared) / blackening
+        return np.r_[derivative, -derivative_weight * derivative - amplitude_weight * amplitude]
 
     # Regularity fixes the horizon slope, leaving only the amplitude to match at the boundary
-    eps = 1e-7
-    slope = 1 - wave / 3
-    sol = solve_ivp(
-        master,
-        (1 - eps, eps),
-        np.r_[1 - eps * slope, slope],
+    endpoint_offset = 1e-7
+    slope = 1 - wave_number_squared / 3
+    solution = solve_ivp(
+        master_equation,
+        (1 - endpoint_offset, endpoint_offset),
+        np.r_[1 - endpoint_offset * slope, slope],
         rtol=3e-11,
         atol=1e-11,
         method="DOP853",
         dense_output=depth is not None,
     )
-    if not sol.success:
-        raise RuntimeError(sol.message)
-    n = len(wave)
-    source = sol.y[:n, -1]
+    if not solution.success:
+        raise RuntimeError(solution.message)
+    wave_count = len(wave_number_squared)
+    source = solution.y[:wave_count, -1]
     if depth is None:
         return 2 / (3 * source)
-    u = np.clip(depth, eps, 1 - eps)
-    profile = 2 / (2 + u**3) * sol.sol(u)[:n] / source[:, None]
+    u = np.clip(depth, endpoint_offset, 1 - endpoint_offset)
+    profile = 2 / (2 + u**3) * solution.sol(u)[:wave_count] / source[:, None]
     # The solver stops just inside both endpoints, so we use the known limits there
     profile = np.where(np.asarray(depth) == 0, 1.0, profile)
     return np.where(np.asarray(depth) == 1, 2 / (3 * source[:, None]), profile)

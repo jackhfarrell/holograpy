@@ -5,7 +5,14 @@ from numpy.polynomial.chebyshev import chebmul
 
 
 def affine_matrix(source_count, target_count, scale, shift):
-    """Expand each source T_n(scale*x+shift) in the target Chebyshev basis."""
+    """Expand the source Chebyshev polynomials after an affine coordinate change.
+
+    :param source_count: Number of source modes.
+    :param target_count: Number of retained target modes.
+    :param scale: Slope of the affine coordinate change.
+    :param shift: Offset in the source coordinate.
+    :returns: Matrix mapping source coefficients to the target interval.
+    """
     result = np.zeros((target_count, source_count))
     older = np.array([1.0])
     result[0, 0] = 1
@@ -21,34 +28,45 @@ def affine_matrix(source_count, target_count, scale, shift):
     return result
 
 
-def restrict(source, target, values):
-    """Restrict modal coefficients to nested target patches, returning None if the patches cross."""
-    sr, tr = source.radial_breaks, target.radial_breaks
-    sy, ty = source.transverse_breaks, target.transverse_breaks
-    radial = np.searchsorted(sr, (np.array(tr[:-1]) + tr[1:]) / 2) - 1
-    transverse = np.searchsorted(sy, (np.array(ty[:-1]) + ty[1:]) / 2) - 1
-    for indices, new, old in ((radial, tr, sr), (transverse, ty, sy)):
-        if any(
-            new[i] < old[j] - 1e-15 or new[i + 1] > old[j + 1] + 1e-15
-            for i, j in enumerate(indices)
-        ):
-            return None
-    out = np.zeros(
-        (len(values), len(target.r) - 1, values.shape[2], len(target.y)), dtype=values.dtype
-    )
-    for i, j in enumerate(radial):
-        a, b = target.radial_patches[i], source.radial_patches[j]
-        scale = (tr[i + 1] - tr[i]) / (sr[j + 1] - sr[j])
-        shift = ((tr[i] - sr[j]) + (tr[i + 1] - sr[j + 1])) / (sr[j + 1] - sr[j])
-        R = affine_matrix(b.stop - b.start, a.stop - a.start, scale, shift)
-        for k, source_y in enumerate(transverse):
-            c, d = target.transverse_patches[k], source.transverse_patches[source_y]
-            scale = (ty[k + 1] - ty[k]) / (sy[source_y + 1] - sy[source_y])
-            shift = ((ty[k] - sy[source_y]) + (ty[k + 1] - sy[source_y + 1])) / (
-                sy[source_y + 1] - sy[source_y]
+def _patch_restriction_matrix(source, target):
+    """One block per target patch, which must lie entirely in one source patch.
+
+    :param source: Original piecewise Chebyshev axis.
+    :param target: Axis obtained by subdivision or a change of order.
+    :returns: Block matrix mapping source modes to target modes.
+    :raises ValueError: If a target patch crosses a source interface or leaves the domain.
+    """
+    matrix = np.zeros((len(target.nodes), len(source.nodes)))
+    for i, target_patch in enumerate(target.patches):
+        lo, hi = target.breaks[i : i + 2]
+        j = np.searchsorted(source.breaks, (lo + hi) / 2) - 1
+        if j < 0 or j >= len(source.patches):
+            raise ValueError("Refinement must keep each new patch inside one old patch")
+        left, right = source.breaks[j : j + 2]
+        if lo < left - 1e-15 or hi > right + 1e-15:
+            raise ValueError("Refinement must keep each new patch inside one old patch")
+        source_patch = source.patches[j]
+        target_count, source_count = matrix[target_patch, source_patch].shape
+        if (lo, hi) == (left, right):
+            matrix[target_patch, source_patch] = np.eye(target_count, source_count)
+        else:
+            scale = (hi - lo) / (right - left)
+            shift = ((lo - left) + (hi - right)) / (right - left)
+            matrix[target_patch, source_patch] = affine_matrix(
+                source_count, target_count, scale, shift
             )
-            Y = affine_matrix(d.stop - d.start, c.stop - c.start, scale, shift)
-            local = values[:, b.start - 1 : b.stop - 1, :, d]
-            radial_values = np.einsum("ij,ajxk->aixk", R, local)
-            out[:, a.start - 1 : a.stop - 1, :, c] = np.einsum("lk,aixk->aixl", Y, radial_values)
-    return out
+    return matrix
+
+
+def restrict(source, target, values):
+    """Restrict the radial and transverse expansions, without sampling the field.
+
+    :param source: Original equilibrium grid.
+    :param target: Grid with compatible radial and transverse subdivisions.
+    :param values: Modal fields in checkpoint order.
+    :returns: Coefficients on the new patches at the original longitudinal points.
+    """
+    radial_restriction = _patch_restriction_matrix(source.radial, target.radial)
+    transverse_restriction = _patch_restriction_matrix(source.transverse, target.transverse)
+    radial = radial_restriction @ values.reshape(len(values), len(source.r), -1)
+    return radial.reshape(len(values), len(target.r), *values.shape[2:]) @ transverse_restriction.T

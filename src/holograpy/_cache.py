@@ -10,6 +10,10 @@ USER_CACHE_DIR = Path(AppDirs("holograpy", appauthor=False).user_cache_dir)
 
 
 def _configure_kernel_cache():
+    """Select a Numba cache keyed by the package sources.
+
+    :returns: SHA-256 digest identifying the compiled kernels.
+    """
     # Changing a kernel also invalidates the cached code that calls it
     digest = sha256()
     root = Path(__file__).parent

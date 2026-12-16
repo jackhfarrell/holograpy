@@ -1,0 +1,26 @@
+{
+  "source": "34bed3e410f4a2ab6cbbbc2818d0b165c19bfe020ed8017abd9249479c85e289",
+  "threads": 1,
+  "times": {
+    "ripple": {
+      "compile": 21.822844124864787,
+      "wall": 22.389689957955852
+    },
+    "recycled": {
+      "compile": 0,
+      "wall": 0.6510959998704493
+    },
+    "neutral_flow": {
+      "compile": 0,
+      "wall": 0.48205629107542336
+    },
+    "drive": {
+      "compile": 0,
+      "wall": 0.02161799999885261
+    },
+    "moving": {
+      "compile": 0,
+      "wall": 1.174985917052254
+    }
+  }
+}

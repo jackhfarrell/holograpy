@@ -22,32 +22,41 @@ hp.solve_background(
 )
 ```
 
-Returns a `Background`. `T>0`, `mu`, and `kw` are inverse lengths. `L` is the AdS radius, `kappa2` the gravitational coupling $\kappa^2$, and `gF2` the Maxwell coupling.
+Returns a `Background`, which keeps the same geometry, physical parameters, reference, fields and diagnostics as a restored checkpoint, without the Newton work arrays. `T>0`, `mu`, and `kw` are inverse lengths. `L` is the AdS radius, `kappa2` the gravitational coupling $\kappa^2$, and `gF2` the Maxwell coupling.
 
 `seed` is an earlier `Background` or the path to its checkpoint. Its mesh must have the same mean width and the same half- or full-strip layout. If the period changes, the new mesh must keep or split the patches of the old one.
 
-The solver stops when the largest residual falls below `tolerance` or after `max_steps` Newton steps. Each linear solve uses at most `cycles` GMRES cycles of `restart` directions. `recycled=True` selects the solver with a recycled preconditioner, and `callback`, if given, runs after each accepted Newton step.
+Newton converges when the largest absolute assembled residual is at most `tolerance`, including at the initial fields or on the last of `max_steps` steps. Each linear solve uses at most `cycles` GMRES cycles of `restart` directions. With `recycled=True`, LGMRES retains up to three correction directions between cycles and Newton steps, within the same restart budget, and can try an inexact correction when it reaches the cycle limit. A restart of one leaves room only for a new direction.
+
+Each row of `history` records the zero-based step index, the maximum absolute residual **before** the step, the total Arnoldi directions across cycles, including augmentation directions but excluding residual checks, the final linear residual in the L2 norm, and the accepted damping factor. A failed attempt has zero damping. If no step was attempted, the array has shape `(0, 5)`.
+
+After each accepted step, `callback(iteration, maximum, iterations, damping, fields)` receives the maximum absolute residual **after** the step and the corresponding fields. The solver updates the fields in place, so copy `fields.bulk` if you need a snapshot.
 
 | Attribute or method | Meaning |
 | --- | --- |
+| `fields.bulk`, `history` | Read-only modal coefficients and Newton history for a solved or loaded background. |
+| `editable_copy()` | A writable copy of the coefficients on the same grid, with empty diagnostics and history. After editing, pass the copy as `seed` to `hp.solve_background` to obtain a new accepted solution. |
 | `converged` | Whether Newton reached its tolerance. `None` if a checkpoint has no record of it. |
 | `accepted`, `require_accepted()` | Whether the solve also passed the physical checks. `require_accepted()` returns the background or raises `ValueError`. |
-| `diagnostics`, `history`, `audit()` | The recorded checks (including `root_reason`, `root_residual`, and `dense["einstein_max"]`), the Newton history, and a fresh evaluation of the checks from the fields. |
+| `diagnostics`, `history`, `audit()` | The recorded checks (including `root_reason`, `root_residual`, and `dense["einstein_max"]`), the Newton history, and a fresh evaluation of the checks from the fields. An audit leaves the recorded acceptance status unchanged. |
 | `wall_scalar(side)` | The wall scalar on the lower (`side=0`) or upper (`side=-1`) wall: its horizon gradient, junction stress, and residual. |
 | `save(path)`, `hp.load_background(path)` | Write or read the fields, diagnostics, and history as a NumPy checkpoint. |
 | `parameters`, `grid` | The `hp.Parameters` of the solve and the collocation grid. |
+| `mean_charge_density()` | The total conserved charge of the accepted background, divided by its projected area, which is the period times the mean channel width. |
 
 `hp.Parameters` holds the physical scales, and `hp.RNReference.from_parameters(parameters)` gives the planar Reissner–Nordström reference at the same `T` and `mu`.
 
 ## Transport
 
-Every solver requires an accepted background. Its grid is independent of the equilibrium mesh, so it can be refined without solving the equilibrium again.
+Every transport solver requires an accepted background. The transport grid is independent of the equilibrium mesh, so it can be refined without solving the equilibrium again.
+
+The equilibrium nodes `background.grid.r` omit the horizon. Both boundary solvers return `rho`, the squared radius $\rho=r^2$, including the horizon at zero and the AdS boundary at one. The stream arrays have axes `(rho, x, y)`, while the section currents have axes `(rho, x)`. For code that accesses a transport grid directly, `rho` and `D_rho` replace the former `r` and `Dr` attributes.
 
 | Call | Outputs |
 | --- | --- |
 | `hp.neutral_current(background, drive=1.0, ...)` | At neutrality, `cartesian_current` at the boundary and `section_current` at each radial and longitudinal point. Valid when `converged` is true. |
 | `hp.charged_current(background, drive=1.0, ...)` | At finite density and zero thermal drive, `cartesian_current` and `cartesian_heat_current` at the boundary, and both section fluxes at each radial and longitudinal point, from the coupled bulk response. `converged` checks the collocation solves. Only refining the transport grid checks the spatial profiles. |
-| `hp.driven_current(background, drive=1.0, ...)` | In a charged channel at zero thermal drive, `current` and `heat_current` on the horizon with their stream functions, and `current_variation`, `wall_leakage`, and `power_mismatch`. Valid when `info == 0`. Raises `ValueError` for a charged straight strip, which has no finite steady response. `hp.fixed_current` is the same function. |
+| `hp.driven_current(background, drive=1.0, ...)` | In a charged channel at zero thermal drive, `current` and `heat_current` on the horizon with their stream functions, and `current_variation`, `wall_leakage`, and `power_mismatch`. Valid when `info == 0`. Raises `ValueError` for a charged straight strip with conserved momentum, where both `kw` and `inverse_slip` are zero. `hp.fixed_current` is the same function. |
 | `hp.horizon_transport(background, nx=33, ny=90, rtol=1e-12)` | Profiles at unit velocity flux and at unit electric flux, each with the longitudinal velocity and the relative current. Raises `RuntimeError` if conjugate gradients fail. |
 
 ## Planar response

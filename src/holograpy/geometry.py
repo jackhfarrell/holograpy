@@ -16,6 +16,10 @@ class Wall:
     sines: tuple[float, ...] = ()
 
     def __post_init__(self):
+        """Freeze the Fourier coefficients and check that the wall is finite.
+
+        :raises ValueError: If any position or amplitude is nonfinite.
+        """
         for name in ("cosines", "sines"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         if not all(map(isfinite, (self.mean, *self.cosines, *self.sines))):
@@ -31,6 +35,10 @@ class Channel:
     upper: Wall
 
     def __post_init__(self):
+        """Check the period, mean width and choice of transverse origin.
+
+        :raises ValueError: If the period or mean width is invalid, or the walls are off center.
+        """
         if not isfinite(self.length) or self.length <= 0 or self.width <= 0:
             raise ValueError("The channel needs a positive period and mean width")
         if self.lower.mean != -self.upper.mean:
@@ -38,11 +46,20 @@ class Channel:
 
     @property
     def width(self):
+        """Measure the mean wall separation.
+
+        :returns: Difference between the two mean wall positions.
+        """
         return self.upper.mean - self.lower.mean
 
     @classmethod
     def mirrored(cls, length, upper):
-        """Reflect the upper wall across the transverse origin."""
+        """Reflect the upper wall across the transverse origin.
+
+        :param length: Longitudinal period.
+        :param upper: Upper wall in physical coordinates.
+        :returns: Channel symmetric about the centerline.
+        """
         lower = Wall(-upper.mean, tuple(-a for a in upper.cosines), tuple(-a for a in upper.sines))
         return cls(length, lower, upper)
 
@@ -62,8 +79,15 @@ class Mesh:
     def near_wall(cls, channel: Channel, *, order: int, nx: int, T: float | None = None):
         """Resolve both walls and the radial boundary at the given polynomial order.
 
-        Wall distances are physical lengths on the mean strip. Given the temperature, the
-        mesh also adds patches on the thermal length scale in wide channels.
+        Wall distances are physical lengths on the mean strip. Given the temperature, the mesh
+        also adds patches on the thermal length scale in wide channels.
+
+        :param channel: Geometry setting the mean wall separation.
+        :param order: Base polynomial order, increased by eight on the first radial patch.
+        :param nx: Odd number of longitudinal points.
+        :param T: Optional positive temperature for thermal refinement.
+        :returns: Mesh refined near the branes and the AdS boundary.
+        :raises ValueError: If a supplied temperature is nonpositive or nonfinite.
         """
         width = channel.width
         distances = [d for d in (0, 0.000075, 0.00075, 0.0075, 0.075, 0.65, 2) if d < width / 2]
@@ -82,6 +106,12 @@ class Mesh:
         )
 
     def grid(self, channel):
+        """Convert the two wall profiles into width and centerline modes.
+
+        :param channel: Periodic channel whose walls define the map.
+        :returns: Modal equilibrium grid, using reflection when the mesh and geometry permit it.
+        :raises ValueError: If the requested grid is incompatible with the channel.
+        """
         # The wall difference sets the width and their average sets the centerline
         modes = {}
         for name in ("cosines", "sines"):

@@ -1,0 +1,62 @@
+{
+  "case": "drive",
+  "threads": 4,
+  "source": "34bed3e410f4a2ab6cbbbc2818d0b165c19bfe020ed8017abd9249479c85e289",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "versions": [
+    "3.12.14",
+    "2.3.5",
+    "1.18.1",
+    "0.68.1"
+  ],
+  "warmup": 0.0074141251388937235,
+  "samples": [
+    {
+      "seconds": 0.006544042145833373,
+      "peak_mib": 114.546875,
+      "counts": {
+        "transport_setup": 1,
+        "transport_inverse": 9,
+        "cg": 9
+      },
+      "times": {
+        "transport_setup": 0.0005177089478820562,
+        "transport_inverse": 0.0010267083998769522,
+        "cg": 0.0028955000452697277
+      }
+    },
+    {
+      "seconds": 0.006407625041902065,
+      "peak_mib": 114.546875,
+      "counts": {
+        "transport_setup": 1,
+        "transport_inverse": 9,
+        "cg": 9
+      },
+      "times": {
+        "transport_setup": 0.0005095407832413912,
+        "transport_inverse": 0.0010086244437843561,
+        "cg": 0.0028718330431729555
+      }
+    },
+    {
+      "seconds": 0.006641542073339224,
+      "peak_mib": 114.546875,
+      "counts": {
+        "transport_setup": 1,
+        "transport_inverse": 9,
+        "cg": 9
+      },
+      "times": {
+        "transport_setup": 0.0005292920395731926,
+        "transport_inverse": 0.001023292075842619,
+        "cg": 0.002878833096474409
+      }
+    }
+  ],
+  "passed": true,
+  "residual": 6.447136560323535e-11,
+  "power_mismatch": 1.4191980923783376e-12,
+  "variation": 2.546585164964199e-10,
+  "leakage": 1.0231497765572775e-10
+}
