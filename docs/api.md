@@ -22,13 +22,13 @@ hp.solve_background(
 )
 ```
 
-Returns a `Background`. `T>0`, `mu`, and `kw` are inverse lengths. `L` is the AdS radius, `kappa2` the gravitational coupling $\kappa^2$, and `gF2` the Maxwell coupling.
+Returns a `Background`, which keeps the same geometry, physical parameters, reference, fields and diagnostics as a restored checkpoint, without the Newton work arrays. `T>0`, `mu`, and `kw` are inverse lengths. `L` is the AdS radius, `kappa2` the gravitational coupling $\kappa^2$, and `gF2` the Maxwell coupling.
 
 `seed` is an earlier `Background` or the path to its checkpoint. Its mesh must have the same mean width and the same half- or full-strip layout. If the period changes, the new mesh must keep or split the patches of the old one.
 
-Newton converges when the largest absolute assembled residual is at most `tolerance`, including at the initial fields or on the last of `max_steps` steps. Each linear solve uses at most `cycles` GMRES cycles of `restart` directions. With `recycled=True`, the solver retains Krylov directions between cycles and can try an inexact correction when it reaches the cycle limit.
+Newton converges when the largest absolute assembled residual is at most `tolerance`, including at the initial fields or on the last of `max_steps` steps. Each linear solve uses at most `cycles` GMRES cycles of `restart` directions. With `recycled=True`, LGMRES retains up to three correction directions between cycles and Newton steps, within the same restart budget, and can try an inexact correction when it reaches the cycle limit. A restart of one leaves room only for a new direction.
 
-Each row of `history` records the zero-based step index, the maximum absolute residual **before** the step, the total GMRES iterations across cycles, the final linear residual in the L2 norm, and the accepted damping factor. A failed attempt has zero damping. If no step was attempted, the array has shape `(0, 5)`.
+Each row of `history` records the zero-based step index, the maximum absolute residual **before** the step, the total Arnoldi directions across cycles, including augmentation directions but excluding residual checks, the final linear residual in the L2 norm, and the accepted damping factor. A failed attempt has zero damping. If no step was attempted, the array has shape `(0, 5)`.
 
 After each accepted step, `callback(iteration, maximum, iterations, damping, fields)` receives the maximum absolute residual **after** the step and the corresponding fields. The solver updates the fields in place, so copy `fields.bulk` if you need a snapshot.
 

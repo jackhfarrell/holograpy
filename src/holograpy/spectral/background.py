@@ -3,13 +3,13 @@
 import json
 from dataclasses import asdict
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 
 from .equilibrium import ChannelProblem, Fields
 from .grid import make_grid
 from .parameters import Parameters
+from .reference import BackgroundData, RNReference
 
 
 def save_background(path, problem, fields, report, history=None, *, compressed=True):
@@ -96,9 +96,5 @@ def load_background(path, *, operators=True, with_report=False):
     if operators:
         problem = ChannelProblem(grid, parameters)
     else:
-        from .reference import RNReference
-
-        problem = SimpleNamespace(
-            grid=grid, parameters=parameters, reference=RNReference.from_parameters(parameters)
-        )
+        problem = BackgroundData(grid, parameters, RNReference.from_parameters(parameters))
     return (problem, fields, *extras)

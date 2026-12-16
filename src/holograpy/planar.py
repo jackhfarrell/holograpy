@@ -8,6 +8,7 @@ from scipy.integrate import solve_ivp
 from holograpy.spectral.equilibrium import ChannelProblem, Fields
 from holograpy.spectral.grid import make_grid
 from holograpy.spectral.parameters import Parameters
+from holograpy.spectral.reference import BackgroundData
 
 FIELDS = (0, 1, 2, 3, 4, 7)
 
@@ -106,15 +107,11 @@ def planar_response(
 
 def audit_response(problem, direction):
     """Check the first-order solution on a finer grid at two perturbation amplitudes."""
-    from types import SimpleNamespace
-
     from holograpy.spectral.grid import transfer_fields
     from holograpy.spectral.validation import physical_diagnostics, refined_grid
 
     grid = refined_grid(problem.grid)
-    enriched = SimpleNamespace(
-        grid=grid, parameters=problem.parameters, reference=problem.reference
-    )
+    enriched = BackgroundData(grid, problem.parameters, problem.reference)
     remainder = transfer_fields(problem.grid, direction, grid)
     full = remainder.copy()
     phase = 2 * pi * grid.x / grid.length

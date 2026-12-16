@@ -49,6 +49,8 @@ def restrict(source, target, values):
             )
             Y = affine_matrix(d.stop - d.start, c.stop - c.start, scale, shift)
             local = values[:, b.start - 1 : b.stop - 1, :, d]
-            radial_values = np.einsum("ij,ajxk->aixk", R, local)
-            out[:, a.start - 1 : a.stop - 1, :, c] = np.einsum("lk,aixk->aixl", Y, radial_values)
+            radial_values = (R @ local.reshape(len(values), R.shape[1], -1)).reshape(
+                len(values), R.shape[0], *local.shape[2:]
+            )
+            out[:, a.start - 1 : a.stop - 1, :, c] = radial_values @ Y.T
     return out

@@ -1,14 +1,14 @@
 """Check every physical point while keeping only a few radial rows in memory."""
 
-from types import SimpleNamespace
-
 import numpy as np
+from scipy import fft
 
 from ._bulk import DisplacementBulk
 from .equilibrium import Fields
 from .grid import make_grid, transfer_fields
 from .horizon import audit as horizon_audit
 from .pointwise import evaluate_points
+from .reference import BackgroundData
 from .static_tensors import StaticTensors
 
 
@@ -193,16 +193,14 @@ def diagnose(problem, fields):
         solved=physical_diagnostics(problem, fields, radial_rows=2),
         horizon=horizon_audit(problem, fields),
     )
-    modes = np.fft.rfft(fields.bulk, axis=2)
+    modes = fft.rfft(fields.bulk, axis=2)
     report["fourier_relative_tail"] = float(
         np.max(abs(modes[:, :, -2:])) / max(np.max(abs(modes)), 1e-30)
     )
     del modes
     grid = refined_grid(problem.grid, increment=3)
     values = Fields(transfer_fields(problem.grid, fields.bulk, grid))
-    independent = SimpleNamespace(
-        grid=grid, parameters=problem.parameters, reference=problem.reference
-    )
+    independent = BackgroundData(grid, problem.parameters, problem.reference)
     report["dense"] = physical_diagnostics(independent, values, radial_rows=2)
     report["dense_horizon"] = horizon_audit(independent, values)
     report["accepted_background"] = background_accepted(report)

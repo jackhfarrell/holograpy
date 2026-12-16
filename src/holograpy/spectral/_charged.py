@@ -11,6 +11,7 @@ the two bulk equations.
 from typing import NamedTuple
 
 import numpy as np
+from scipy import fft
 from scipy.interpolate import barycentric_interpolate
 from scipy.sparse.linalg import LinearOperator, gmres
 
@@ -153,11 +154,11 @@ class _PlanarInverse:
 
     def apply(self, vector):
         values = vector.reshape(self.shape)
-        modes = np.fft.rfft(values, axis=2) @ self.projection.T
+        modes = fft.rfft(values, axis=2) @ self.projection.T
         modes = modes.transpose(2, 3, 0, 1).reshape(*self.inverse.shape[:2], -1)
         solved = (self.inverse @ modes[..., None])[..., 0]
         solved = solved.reshape(*self.inverse.shape[:2], *self.shape[:2]).transpose(2, 3, 0, 1)
-        return np.fft.irfft(solved @ self.basis.T, n=self.shape[2], axis=2).ravel()
+        return fft.irfft(solved @ self.basis.T, n=self.shape[2], axis=2).ravel()
 
 
 def solve_charged_boundary_current(

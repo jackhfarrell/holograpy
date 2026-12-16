@@ -5,7 +5,9 @@ Use z=zh*(1-r²) and f=1-(1+Q2)*(z/zh)**3+Q2*(z/zh)**4.
 
 from dataclasses import dataclass
 from math import pi, sqrt
+from typing import NamedTuple
 
+from .grid import DomainGrid
 from .parameters import Parameters
 
 
@@ -42,3 +44,11 @@ class RNReference:
     def potential(self, r):
         """Return A_t=mu*r**2, zero at the horizon and mu at the boundary."""
         return self.mu * r**2
+
+
+class BackgroundData(NamedTuple):
+    """Geometry and physical scales shared by transport, checkpoints and audits."""
+
+    grid: DomainGrid
+    parameters: Parameters
+    reference: RNReference

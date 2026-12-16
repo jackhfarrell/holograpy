@@ -145,6 +145,12 @@ $$
 \partial_r=2r\partial_\rho,\qquad \partial_r^2=2\partial_\rho+4\rho\partial_\rho^2 .
 $$
 
+The evaluation and derivative matrices act directly on the coefficients, using
+NumPy matrix products in the two Chebyshev directions. In the periodic direction
+we use the Fourier differentiation matrix through $N_x=257$, beyond which we
+apply the multipliers $ik$ and $-k^2$ to a real transform with `scipy.fft`.
+The inverse transform always receives the odd grid length.
+
 Chebyshev–Lobatto points include both ends of each interval, except on the
 first radial patch, where a Radau grid omits the horizon. Evenness in $r$
 already enforces regularity, so we can avoid evaluating singular polar
@@ -198,6 +204,21 @@ derivatives as in $\mathcal R$, and combine them when evaluating the nonlinear
 expressions. The imaginary part gives the variation without subtracting nearly
 equal residuals.
 
+When the wall scalar is present, let $A(c)\psi=b(c)$ be the collocation
+equation for the periodic part $\psi=\chi-k_W x$. At each Newton iterate we
+factor the real wall operator once with SuperLU. For each direction we
+differentiate its coefficients by complex step and solve
+
+$$
+A\,\delta\psi=\delta b-(\delta A)\psi .
+$$
+
+Here the matching and Dirichlet rows have zero variation. We apply
+$\delta A$ to the frozen polynomial by matrix products, which avoids forming
+a new sparse matrix. The variation of the stress includes both the change of
+metric and $\delta\psi$. Each line search trial and independent audit still
+solves the full scalar problem on its own geometry.
+
 **The preconditioner.** On thin patches, second derivatives amplify some
 directions by many orders of magnitude relative to others. To accelerate GMRES
 we construct an approximate inverse $M$ of $J$. Only in constructing $M$ do we
@@ -213,7 +234,11 @@ In these [preconditioning matrices](https://github.com/jackhfarrell/holograpy/bl
 we retain the strip boundary and matching conditions, use short finite differences
 within each patch and decouple the $U$ and $B$ equations from the other fields
 and from one another. We reuse the sparse LU factors throughout Newton iteration,
-with nearby high harmonics sharing a factorization on large grids.
+with nearby high harmonics sharing a factorization on large grids. We scale
+each row by its largest absolute entry before factorization and apply the
+same scaling to the source. The public SciPy real FFT gives one strip per
+nonnegative frequency. For a real SuperLU factor we solve for the real and
+imaginary parts together, as two columns of the right-hand side.
 
 ```text
 Apply M to b
@@ -241,16 +266,21 @@ Newton iteration
         set c <- c + a dc, or stop if no trial succeeds
 ```
 
-The default iteration tightens the linear tolerance as the root is approached
-and stops if GMRES fails to converge within the allotted cycles. An optional
-inexact iteration stores the Krylov basis in single precision and retains a few
-weakly amplified directions between cycles. Recombining these directions into
-columns $D$ so that $Q=JD$ has orthonormal columns, we use $M+(D-MQ)Q^T$ as
-the preconditioner for the next cycle. This maps $Q$ exactly to $D$. We
-recompute the images with the current Jacobian. In this variant, an incomplete
-linear solve can still give a useful step if it passes the same line search.
-Both variants require $\|\mathcal R(c)\|_\infty$ to reach the prescribed
-Newton tolerance, by default $10^{-8}$.
+SciPy GMRES acts on the composed `LinearOperator` $JM$. The relative
+tolerance is $\min(10^{-2},\max(10^{-8},0.1\sqrt{\|\mathcal R\|_\infty}))$,
+with an absolute floor of one hundredth of the Newton tolerance. We count
+inner iterations with the `pr_norm` callback, while `maxiter` counts restart
+cycles. Before accepting a correction we evaluate the original linear residual
+independently. These extra Jacobian products do not count as Arnoldi iterations.
+
+With `recycled=True` we use SciPy LGMRES with the same adaptive tolerance,
+retaining up to three previous cycle corrections in the right-preconditioned
+coordinates. We apply the current $JM$ to them afresh. Each augmented cycle
+uses at most `restart` directions, including recycled directions, leaving at
+least one slot for a new direction. Both solvers use double precision.
+If the cycle budget runs out, only the recycled variant can try the incomplete
+correction in the line search. Both require $\|\mathcal R\|_\infty$ to reach
+the prescribed Newton tolerance, by default $10^{-8}$.
 
 ## Checks on the equilibrium
 
@@ -311,7 +341,11 @@ traction. An anchored scalar adds $(L/\kappa^2)\int d\ell_h\,(v^x\partial_x\chi_
 on each wall, where $d\ell_h$ is proper length. We integrate the quadratic
 form on a finer grid than the trial streams to resolve products of the fields,
 and solve the resulting symmetric linear equations by preconditioned conjugate
-gradients.
+gradients. Both horizon problems use SciPy CG. We check the weak equations
+directly and, if the recursive residual has underestimated the defect, use
+the remaining iteration budget to solve for a correction. We evaluate the
+two contributions to the residual separately, since high derivatives can
+amplify roundoff in the sum of the streams.
 
 ```text
 For prescribed fluxes
@@ -352,7 +386,10 @@ boundary value problem on the computed channel geometry, fixing the horizon
 streams, keeping their wall values constant at every depth and imposing zero
 magnetic field and zero curl of the metric source at the AdS boundary.
 Here GMRES uses a separate preconditioner, obtained from the stream equations
-on the planar brane.
+on the planar brane. For the neutral bulk equations we assemble the radial
+and transverse stencils once as sparse Kronecker products and shift the
+interior diagonal for each wave number. The charged bulk equations retain
+their coupled planar inverse, with a separate check of both stream equations.
 
 At the boundary the mapped flux density $(\partial_y\psi,-\partial_x\psi)$
 gives the Cartesian current

@@ -8,14 +8,14 @@ at the horizon.
 from typing import NamedTuple
 
 import numpy as np
-from numba import njit
-from scipy.fft import dct
+from scipy.fft import dct, irfft, rfft
 from scipy.interpolate import BarycentricInterpolator
 
-from ._maxwell import _horizon_charge_flux, _scale_into, _transport_geometry
+from ._maxwell import _horizon_charge_flux, _transport_geometry
 from ._periodic import _periodic_projection
+from .fourier import dense_inverse, solve_modes
 from .grid import PeriodicGrid
-from .linalg import CGWorkspace, DenseLU, RealFourier, cg_into
+from .linalg import conjugate_gradient, operator
 
 
 class ChargedHorizonResult(NamedTuple):
@@ -204,7 +204,9 @@ class HorizonStokes:
     def stream(self, values, out=None):
         """Rebuild the stream on the trial grid."""
         result = np.empty(self.shape, dtype=values.dtype) if out is None else out
-        _stream_into(values, self.linear, result, self.interior_size)
+        jump = values[-1] if len(values) > self.interior_size else 0.0
+        result[:] = jump * self.linear
+        result[:, 1:-1] += values[: self.interior_size].reshape(self.shape[0], -1)
         return result
 
     def gradients(self, values, out=None):
@@ -224,7 +226,7 @@ class HorizonStokes:
             out = np.empty((2, *self.root.shape))
         np.divide(dy, self.root, out=out[0])
         np.divide(dx, self.root, out=out[1])
-        _scale_into(out[1], -1.0, out[1])
+        out[1] *= -1.0
         return out
 
     def _stream_adjoint(self, x, y):
@@ -246,7 +248,7 @@ class HorizonStokes:
             out = np.empty(self.stream_size)
         np.copyto(out[: self.interior_size].reshape(self.shape[0], -1), result[:, 1:-1])
         np.multiply(result, self.linear, out=work.coarse)
-        out[self.interior_size] = _array_sum(work.coarse)
+        out[self.interior_size] = work.coarse.sum()
         return out
 
     def strain(self, velocity, out=None):
@@ -259,7 +261,7 @@ class HorizonStokes:
         np.matmul(work.covector, self.grid.Dy.T, out=work.first[1])
         out[0] = work.first[0, 0]
         np.add(work.first[1, 0], work.first[0, 1], out=out[1])
-        _scale_into(out[1], 0.5, out[1])
+        out[1] *= 0.5
         out[2] = work.first[1, 1]
         for i, (a, b) in enumerate(((0, 0), (0, 1), (1, 1))):
             for c in range(2):
@@ -275,10 +277,10 @@ class HorizonStokes:
         s11, s12, s22 = work.stress
         np.matmul(self.grid.Dx.T, s11, out=work.force_covector[0])
         np.matmul(s12, self.grid.Dy, out=work.temporary)
-        _scale_into(work.temporary, 0.5, work.temporary)
+        work.temporary[:] *= 0.5
         work.force_covector[0] += work.temporary
         np.matmul(self.grid.Dx.T, s12, out=work.force_covector[1])
-        _scale_into(work.force_covector[1], 0.5, work.force_covector[1])
+        work.force_covector[1] *= 0.5
         np.matmul(s22, self.grid.Dy, out=work.temporary)
         work.force_covector[1] += work.temporary
         for c in range(2):
@@ -319,7 +321,7 @@ class HorizonStokes:
         np.subtract(dy, work.weighted[0], out=work.weighted[0])
         np.multiply(self.density, velocity[1], out=work.weighted[1])
         work.weighted[1] += dx
-        _scale_into(work.weighted[1], -1.0, work.weighted[1])
+        work.weighted[1] *= -1.0
         self.resistivity(*work.weighted, out=work.electric)
         self.viscous(velocity, out=work.momentum)
         for component in range(2):
@@ -363,18 +365,15 @@ def solve_charged_horizon(
     )
     inverse = _StokesPreconditioner(stokes)
     rhs = stokes.source()
-    solution = np.zeros(stokes.size)
-    workspace = CGWorkspace.allocate(stokes.size)
-    solved = cg_into(
-        stokes.apply_into,
+    solved = conjugate_gradient(
+        operator(stokes.size, stokes.apply_into),
         rhs,
-        solution,
-        workspace,
-        precondition_into=inverse.apply_into,
+        operator(stokes.size, inverse.apply_into),
         rtol=rtol,
         atol=atol,
         maxiter=maxiter,
     )
+    solution = solved.solution
     info = 0 if solved.converged else 1
     iterations = solved.iterations
     residual = solved.residual_norm
@@ -419,10 +418,10 @@ def solve_charged_horizon(
     primitive = spectral_primitive(-electric[1], g.y, axis=1)
     mid = len(g.y) // 2
     forcing = drive - electric[0, :, mid]
-    modes = np.fft.rfft(forcing)
+    modes = rfft(forcing)
     modes[0] = 0
     modes[1:] /= 1j * 2 * np.pi * np.arange(1, len(modes)) / g.length
-    phi = np.fft.irfft(modes, n=len(g.x))[:, None] + primitive - primitive[:, mid, None]
+    phi = irfft(modes, n=len(g.x))[:, None] + primitive - primitive[:, mid, None]
     return ChargedHorizonResult(
         g,
         phi,
@@ -467,41 +466,25 @@ class _StokesPreconditioner:
             )
             K = dx * stokes.parameters.gF2 * (Dy.T @ (weights * Dy) + q * q * Py.T @ (weights * Py))
             A, K = A[1:-1, 1:-1], K[1:-1, 1:-1]
-            self.factors.append(
-                DenseLU.from_matrix(np.block([[A + c * c * K, -c * K], [-c * K, K]]))
-            )
+            self.factors.append(dense_inverse(np.block([[A + c * c * K, -c * K], [-c * K, K]])))
         # The prescribed stream jump has no variation, even at neutrality
         self.flux_diagonal = (
             1.0 if stokes.fixed_heat_flux else g.length * stokes.parameters.gF2 * c * c / g.width
         )
-        self.transform = RealFourier.allocate(stokes.shape[0])
-        self.physical = np.empty((stokes.shape[0], 2 * (stokes.shape[1] - 2)))
-        self.modes = np.empty_like(self.physical)
-        self.solved = np.empty_like(self.physical)
 
     def apply_into(self, values, out):
         s = self.stokes
         columns = s.shape[1] - 2
-        self.physical[:, :columns] = values[: s.interior_size].reshape(s.shape[0], columns)
-        self.physical[:, columns:] = values[s.stream_size :].reshape(s.shape[0], columns)
-        self.transform.forward_into(self.physical, self.modes)
-        for packed in range(s.shape[0]):
-            self.factors[(packed + 1) // 2].solve_into(self.modes[packed], self.solved[packed])
-        self.transform.inverse_into(self.solved, self.physical)
-        np.copyto(out[: s.interior_size].reshape(s.shape[0], columns), self.physical[:, :columns])
+        physical = np.column_stack(
+            (
+                values[: s.interior_size].reshape(s.shape[0], columns),
+                values[s.stream_size :].reshape(s.shape[0], columns),
+            )
+        )
+        solved = solve_modes(physical, 0, self.factors)
+        out[: s.interior_size] = solved[:, :columns].ravel()
         out[s.interior_size] = float(values[s.interior_size]) / self.flux_diagonal
-        np.copyto(out[s.stream_size :].reshape(s.shape[0], columns), self.physical[:, columns:])
-
-
-@njit(cache=True)
-def _stream_into(values, linear, out, interior_size):
-    nx, ny = out.shape
-    jump = values[interior_size] if len(values) > interior_size else 0.0
-    for i in range(nx):
-        for j in range(ny):
-            out[i, j] = jump * linear[j]
-            if 0 < j < ny - 1:
-                out[i, j] += values[i * (ny - 2) + j - 1]
+        out[s.stream_size :] = solved[:, columns:].ravel()
 
 
 def spectral_primitive(values, nodes, *, axis):
@@ -515,11 +498,3 @@ def spectral_primitive(values, nodes, *, axis):
     result = np.moveaxis(np.polynomial.chebyshev.chebval(x, primitive), -1, 0)
     result -= result[0].copy()
     return np.moveaxis(result, 0, axis)
-
-
-@njit(cache=True)
-def _array_sum(values):
-    total = 0.0
-    for i in range(values.size):
-        total += values.flat[i]
-    return total

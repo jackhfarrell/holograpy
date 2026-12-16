@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import numpy as np
 from scipy.sparse import csr_matrix, diags, eye, kron
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import SuperLU, splu
 
 from .warped import height_jets
 
@@ -31,19 +31,21 @@ def scalar_stress(metric, gradient, L):
     )
 
 
-def solve_wall(problem, fields, side):
-    """Solve the anchored scalar on one wall and return its horizon gradient, junction
-    stress and residual, with side=0 for the lower wall and side=-1 for the upper wall.
-    """
-    grid, p, ref = problem.grid, problem.parameters, problem.reference
-    if not hasattr(grid, "channel"):
-        raise ValueError("Wall axions require the periodic modal strip")
-    V, W, R, RR, _, _, D = grid.real_matrices
+class WallLinearization(NamedTuple):
+    wall: np.ndarray
+    psi: np.ndarray
+    factor: SuperLU
+    scale: np.ndarray
+    residual: float
+
+
+def _geometry(problem, wall, side):
+    grid, ref = problem.grid, problem.reference
+    V, _, _, _, _, _, D = grid.real_matrices
     nr, nx = len(grid.r), len(grid.x)
     r = grid.r[:, None]
     s = 1 - r * r
     f = ref.fhat(r)
-    wall = np.einsum("arxy,y->arx", fields.bulk, W[side])
     theta, lZ, lX, lY, U, F, B = (V @ value for value in wall[:7])
     tilt = grid.dh * grid.y[side] + B
     if grid.warp_roughness:
@@ -70,6 +72,18 @@ def solve_wall(problem, fields, side):
     log_derivative = 1 / r + 2 * r / regular_s
     br = dr @ arr + arx @ D.T + log_derivative * arr
     bx = arx / r + r * (dr @ (arx / r)) + axx @ D.T + log_derivative * arx
+    metric = np.zeros((nr, nx, 3, 3), dtype=wall.dtype)
+    metric[..., 0, 0] = -r * r * time
+    metric[..., 1, 1], metric[..., 2, 2] = xx, rr
+    metric[..., 1, 2] = metric[..., 2, 1] = xr
+    return metric, (arr, 2 * arx, axx, br, bx)
+
+
+def _factor(problem, wall, coefficients):
+    grid, p = problem.grid, problem.parameters
+    V, _, R, RR, _, _, D = grid.real_matrices
+    arr, cross, axx, br, bx = coefficients
+    nr, nx = bx.shape
     unit = eye(nx)
 
     def term(a, radial, longitudinal):
@@ -77,7 +91,7 @@ def solve_wall(problem, fields, side):
 
     operator = (
         term(arr, RR, unit)
-        + term(2 * arx, R, D)
+        + term(cross, R, D)
         + term(axx, V, D @ D)
         + term(br, R, unit)
         + term(bx, V, D)
@@ -98,21 +112,63 @@ def solve_wall(problem, fields, side):
     scale = 1 / np.asarray(abs(operator).max(axis=1).toarray()).ravel()
     scaled = (diags(scale) @ operator).tocsc()
     source = rhs.ravel() * scale
-    psi = spsolve(scaled, source)
+    factor = splu(scaled)
+    psi = factor.solve(source)
     error = float(np.max(abs(scaled @ psi - source)))
-    psi = psi.reshape(nr, nx)
+    return WallLinearization(wall, psi.reshape(nr, nx), factor, scale, error)
+
+
+def _variation(grid, kw, frozen, coefficients):
+    # Apply δA to the frozen polynomial directly, since the matching and AdS rows are fixed
+    V, _, R, RR, _, _, D = grid.real_matrices
+    arr, cross, axx, br, bx = (a.imag for a in coefficients)
+    psi = frozen.psi
+    dr = R @ psi
+    dx = (V @ psi) @ D.T
+    rhs = -(arr * (RR @ psi) + cross * (dr @ D.T) + axx * (dx @ D.T) + br * dr + bx * (kw + dx))
+    rhs[grid.radial_interfaces.ravel()] = 0
+    rhs[-1] = 0
+    delta = frozen.factor.solve(frozen.scale * rhs.ravel())
+    return psi + 1j * delta.reshape(psi.shape)
+
+
+def _sides(grid):
+    return (-1,) if grid.half else (0, -1)
+
+
+def freeze_walls(problem, fields):
+    """Factor each wall once at the current real Newton iterate."""
+    frozen = {}
+    for side in _sides(problem.grid):
+        wall = fields.bulk @ problem.grid.real_matrices[1][side]
+        _, coefficients = _geometry(problem, wall, side)
+        frozen[side] = _factor(problem, wall, coefficients)
+    return frozen
+
+
+def solve_wall(problem, fields, side, *, frozen=None):
+    """With a frozen wall, fields specifies the perturbation of the geometry."""
+    grid, p, ref = problem.grid, problem.parameters, problem.reference
+    V, W, R, _, _, _, D = grid.real_matrices
+    r = grid.r[:, None]
+    wall = fields.bulk @ W[side]
+    if frozen is not None:
+        wall = frozen.wall + 1e-30j * wall
+    metric, coefficients = _geometry(problem, wall, side)
+    if frozen is None:
+        state = _factor(problem, wall, coefficients)
+        psi, error = state.psi, state.residual
+    else:
+        psi = _variation(grid, p.kw, frozen, coefficients)
+        error = frozen.residual
     chi_x = p.kw + (V @ psi) @ D.T
     chi_r = R @ psi
     count = grid.channel.radial_patches[0].stop - 1
     chi_h = p.kw + (((-1.0) ** np.arange(count)) @ psi[:count]) @ D.T
 
-    metric = np.zeros((nr, nx, 3, 3), dtype=wall.dtype)
-    metric[..., 0, 0] = -r * r * time
-    metric[..., 1, 1], metric[..., 2, 2] = xx, rr
-    metric[..., 1, 2] = metric[..., 2, 1] = xr
     gradient = np.stack((np.zeros_like(chi_x), chi_x, chi_r), axis=-1)
     stress = scalar_stress(metric, gradient, p.L)
-    z = ref.zh * s
+    z = ref.zh * (1 - r * r)
     rows = np.array(
         (
             z / r**2 * stress[..., 0, 0],
@@ -130,18 +186,15 @@ def solve_wall(problem, fields, side):
 
 def wall_solutions(problem, fields):
     """Yield the index and anchored scalar solution for each physical wall."""
-    for side in (-1,) if problem.grid.half else (0, -1):
+    for side in _sides(problem.grid):
         yield side, solve_wall(problem, fields, side)
 
 
-def subtract_junction(problem, fields, rows, *, imaginary_scale=None):
-    """Subtract the scalar stress from the wall equations.
-
-    For a complex-step Jacobian product, imaginary_scale selects and scales the imaginary
-    stress.
-    """
-    for side, wall in wall_solutions(problem, fields):
-        stress = wall.scaled_rows
-        if imaginary_scale is not None:
-            stress = stress.imag * imaginary_scale
+def subtract_junction(problem, fields, rows, *, frozen=None):
+    """Subtract the scalar stress or its variation from the wall equations."""
+    for side in _sides(problem.grid):
+        state = None if frozen is None else frozen[side]
+        stress = solve_wall(problem, fields, side, frozen=state).scaled_rows
+        if frozen is not None:
+            stress = stress.imag * 1e30
         rows[[0, 1, 2, 4], :, :, side] -= stress

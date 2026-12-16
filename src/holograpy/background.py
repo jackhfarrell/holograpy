@@ -10,8 +10,8 @@ from .spectral import background as archive
 from .spectral._maxwell import _mean_charge_density
 from .spectral.equilibrium import ChannelProblem, Fields, solve_equilibrium
 from .spectral.grid import transfer_fields
-from .spectral.inexact_newton import solve_recycled
 from .spectral.parameters import Parameters
+from .spectral.reference import BackgroundData
 from .spectral.validation import diagnose
 from .spectral.wall_axion import solve_wall
 
@@ -20,7 +20,7 @@ from .spectral.wall_axion import solve_wall
 class Background:
     """Equilibrium fields, physical checks and Newton history on the solved grid."""
 
-    problem: object
+    problem: BackgroundData
     fields: Fields
     diagnostics: dict
     history: np.ndarray
@@ -88,7 +88,7 @@ def _seed_fields(seed, grid):
     if coefficients is None:
         raise ValueError("Seed transfer must preserve or split the existing patches")
     projector = _periodic_projection(grid.x, source.x, source.length, limit)
-    return Fields(np.ascontiguousarray(np.einsum("jx,arxy->arjy", projector, coefficients)))
+    return Fields(np.ascontiguousarray(projector @ coefficients))
 
 
 def solve_background(
@@ -122,28 +122,18 @@ def solve_background(
     parameters = Parameters(T=T, mu=mu, W=channel.width, L=L, kappa2=kappa2, gF2=gF2, kw=kw)
     problem = ChannelProblem(grid, parameters, batched_jets=True)
     state = _seed_fields(seed, grid)
-    if recycled:
-        result = solve_recycled(
-            problem,
-            state,
-            tolerance=tolerance,
-            inner=restart,
-            max_steps=max_steps,
-            linear_rounds=cycles,
-            linear_fraction=0.05,
-            callback=callback,
-        )
-    else:
-        result = solve_equilibrium(
-            problem,
-            state,
-            tolerance=tolerance,
-            restart=restart,
-            cycles=cycles,
-            max_steps=max_steps,
-            callback=callback,
-        )
-    # A Newton root still has to satisfy the field equations between collocation points
+    result = solve_equilibrium(
+        problem,
+        state,
+        tolerance=tolerance,
+        restart=restart,
+        cycles=cycles,
+        max_steps=max_steps,
+        recycled=recycled,
+        callback=callback,
+    )
+    # Release the Newton work arrays before constructing the enriched check grid
+    problem = BackgroundData(grid, problem.parameters, problem.reference)
     report = diagnose(problem, result.fields)
     report.update(
         physics_accepted=bool(report["accepted_background"]),

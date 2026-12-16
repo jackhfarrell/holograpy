@@ -9,14 +9,14 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 import numpy as np
-from numba import njit
-from scipy.sparse import lil_matrix
+from scipy.sparse import csr_matrix, diags, eye, kron
 from scipy.special import roots_legendre
 
 from ._periodic import _periodic_projection
-from ._stencils import _stencil_weights
+from ._stencils import _stencil_indices, _stencil_weights
+from .fourier import dense_inverse, solve_modes, sparse_inverse
 from .grid import PeriodicGrid
-from .linalg import DenseLU, GMRESWorkspace, RealFourier, SparseLU, gmres_into
+from .linalg import operator, right_gmres
 
 
 class BoundaryCurrentResult(NamedTuple):
@@ -97,20 +97,17 @@ def solve_neutral_boundary_current(
     horizon_source[:, [0, -1]] = 0
     horizon_rhs = -horizon_source.ravel()
     horizon_inverse = _HorizonPreconditioner(grid, horizon_scale)
-    horizon_step = np.zeros(nx * ny)
-    horizon_work = GMRESWorkspace.allocate(nx * ny, min(restart, nx * ny))
-    horizon_result = gmres_into(
-        horizon.apply_into,
+    horizon_result = right_gmres(
+        operator(nx * ny, horizon.apply_into),
         horizon_rhs,
-        horizon_step,
-        horizon_work,
-        precondition_into=horizon_inverse.apply_into,
+        operator(nx * ny, horizon_inverse.apply_into),
+        restart=restart,
+        cycles=maxiter,
         rtol=rtol,
         atol=atol,
-        maxiter=maxiter * restart,
     )
     horizon_info = 0 if horizon_result.converged else 1
-    horizon_correction = horizon_step.reshape(nx, ny)
+    horizon_correction = horizon_result.solution.reshape(nx, ny)
     horizon_unit = linear_stream + horizon_correction
     horizon_residual_norm = horizon_result.residual_norm
     horizon_tolerance = horizon_result.tolerance
@@ -145,20 +142,19 @@ def solve_neutral_boundary_current(
     response = BulkStreamProblem(grid, coeff)
     bulk_rhs = -response.rows(initial, horizon_correction, 0.0, linear_y=linear_y).ravel()
     preconditioner = _RNPreconditioner(grid, problem.reference.zh, problem.reference.Q2)
-    step = np.zeros(initial.size)
-    bulk_work = GMRESWorkspace.allocate(initial.size, min(restart, initial.size))
-    bulk_result = gmres_into(
-        response.apply_into,
+    matrix = operator(initial.size, response.apply_into)
+    inverse = operator(initial.size, preconditioner.apply_into)
+    bulk_result = right_gmres(
+        matrix,
         bulk_rhs,
-        step,
-        bulk_work,
-        precondition_into=preconditioner.apply_into,
+        inverse,
+        restart=restart,
+        cycles=maxiter,
         rtol=rtol,
         atol=atol,
-        maxiter=maxiter * restart,
     )
     bulk_info = 0 if bulk_result.converged else 1
-    stream_correction = initial + step.reshape(initial.shape)
+    stream_correction = initial + bulk_result.solution.reshape(initial.shape)
     bulk_tolerance = bulk_result.tolerance
     bulk_residual = response.rows(
         stream_correction, horizon_correction, 0.0, linear_y=linear_y
@@ -168,19 +164,16 @@ def solve_neutral_boundary_current(
         if bulk_residual_norm <= bulk_tolerance:
             break
         previous_norm = bulk_residual_norm
-        correction = np.zeros(initial.size)
-        correction_rhs = -bulk_residual.ravel()
-        corrected = gmres_into(
-            response.apply_into,
-            correction_rhs,
-            correction,
-            bulk_work,
-            precondition_into=preconditioner.apply_into,
+        corrected = right_gmres(
+            matrix,
+            -bulk_residual.ravel(),
+            inverse,
+            restart=restart,
+            cycles=maxiter,
             rtol=rtol / 10,
             atol=atol / 10,
-            maxiter=maxiter * restart,
         )
-        stream_correction += correction.reshape(initial.shape)
+        stream_correction += corrected.solution.reshape(initial.shape)
         bulk_info = 0 if corrected.converged else 1
         np.copyto(
             bulk_residual,
@@ -326,9 +319,9 @@ def _transport_geometry(
             patch.stop - patch.start - 1,
         )
         Y[np.ix_(selected, np.arange(patch.start, patch.stop))] = basis
-    radial = np.einsum("ij,ajxy->aixy", R, fields.bulk)
-    longitudinal = np.einsum("px,arxy->arpy", projector, radial)
-    transverse = np.einsum("ij,arxj->arxi", Y, longitudinal)
+    radial = R @ fields.bulk.reshape(8, len(source.r), -1)
+    longitudinal = projector @ radial.reshape(8, len(target.r), len(source.x), len(source.y))
+    transverse = longitudinal @ Y.T
     if source.half:
         transverse[[5, 6]] *= np.sign(target.logical_y)[None, None, None, :]
     if source.warp_roughness:
@@ -404,9 +397,9 @@ def _coefficients(problem, grid, bulk):
 
 def _gradients(grid, values, *, linear_y=0.0):
     return (
-        np.einsum("ij,jkl->ikl", grid.Dr, values),
-        np.einsum("ij,kjl->kil", grid.Dx, values),
-        np.einsum("ij,klj->kli", grid.Dy, values) + linear_y,
+        (grid.Dr @ values.reshape(len(grid.r), -1)).reshape(values.shape),
+        grid.Dx @ values,
+        values @ grid.Dy.T + linear_y,
     )
 
 
@@ -440,7 +433,7 @@ class BulkStreamProblem:
         np.matmul(g.Dr, stream.reshape(len(g.r), -1), out=dr.reshape(len(g.r), -1))
         np.matmul(g.Dx, stream, out=dx)
         np.matmul(stream, g.Dy.T, out=dy)
-        _offset_into(dy, linear_y, dy)
+        dy += linear_y
         for target, coefficients in zip(self.flux, self.coefficient_rows):
             np.multiply(coefficients[0], dr, out=target)
             for coefficient, derivative in zip(coefficients[1:], (dx, dy)):
@@ -452,7 +445,7 @@ class BulkStreamProblem:
         np.matmul(g.Dx, qx, out=self.temporary)
         out += self.temporary
         # Subtracting a constant flux before differentiation keeps its derivative exactly zero
-        _subtract_anchor_into(qy, self.temporary)
+        np.subtract(qy, qy[..., qy.shape[-1] // 2, None], out=self.temporary)
         np.matmul(self.temporary, g.Dy.T, out=qy)
         out += qy
         return out
@@ -472,7 +465,7 @@ class BulkStreamProblem:
             np.subtract(stream[0], horizon, out=out[0])
         np.copyto(out[-1], self.flux[0, -1])
         np.copyto(out[:, :, 0], stream[:, :, 0])
-        _offset_into(stream[:, :, -1], -wall_jump, out[:, :, -1])
+        np.subtract(stream[:, :, -1], wall_jump, out=out[:, :, -1])
         return out
 
     def apply_into(self, values, out):
@@ -518,48 +511,22 @@ def _bulk_equation(grid, coeff, stream, *, linear_y=0.0):
     return response.equation_into(stream, response.output, linear_y=linear_y)
 
 
-class FourierBlockInverse:
-    """Apply the saved factors one Fourier mode at a time."""
-
-    def __init__(self, shape, axis, factors):
-        self.shape, self.axis = shape, axis
-        nx = shape[axis]
-        self.transform = RealFourier.allocate(nx)
-        batch = shape[:axis] + shape[axis + 1 :]
-        self.physical = np.empty((nx, *batch))
-        self.modes = np.empty_like(self.physical)
-        self.solved = np.empty_like(self.physical)
-        self.factors = factors
-
-    def apply_into(self, values, out):
-        """Apply the precomputed factors one mode at a time."""
-        np.copyto(self.physical, np.moveaxis(values.reshape(self.shape), self.axis, 0))
-        self.transform.forward_into(self.physical, self.modes)
-        for packed in range(len(self.modes)):
-            self.factors[(packed + 1) // 2].solve_into(
-                self.modes[packed].reshape(-1), self.solved[packed].reshape(-1)
-            )
-        self.transform.inverse_into(self.solved, self.physical)
-        np.copyto(out.reshape(self.shape), np.moveaxis(self.physical, 0, self.axis))
-
-
 class _HorizonPreconditioner:
     """Invert the RN horizon Laplacian by mode with fixed wall values."""
 
     def __init__(self, grid, scale):
         self.shape = (len(grid.x), len(grid.y))
         ny = len(grid.y)
-        factors = []
+        self.inverses = []
         for mode in range(len(grid.x) // 2 + 1):
             wave = 2 * np.pi * mode / grid.length
             matrix = scale * (grid.Dy @ grid.Dy - wave**2 * np.eye(ny))
             matrix[[0, -1]] = 0
             matrix[0, 0] = matrix[-1, -1] = 1
-            factors.append(DenseLU.from_matrix(matrix))
-        self.inverse = FourierBlockInverse(self.shape, 0, factors)
+            self.inverses.append(dense_inverse(matrix))
 
     def apply_into(self, values, out):
-        self.inverse.apply_into(values, out)
+        out[:] = solve_modes(values.reshape(self.shape), 0, self.inverses).ravel()
 
 
 class _RNPreconditioner:
@@ -568,57 +535,32 @@ class _RNPreconditioner:
     def __init__(self, grid, zh, Q2):
         nrho, nx, ny = len(grid.r), len(grid.x), len(grid.y)
         self.shape = (nrho, nx, ny)
-        self.factors = []
-        rho, y = grid.r, grid.y
-        for mode in range(nx // 2 + 1):
-            wave = 2 * np.pi * mode / grid.length
-            matrix = lil_matrix((nrho * ny, nrho * ny))
-            for i in range(nrho):
-                fhat = 1 + (1 - rho[i]) + (1 - rho[i]) ** 2 - Q2 * (1 - rho[i]) ** 3
-                for j in range(ny):
-                    row = i * ny + j
-                    if j == 0 or j == ny - 1 or i == 0:
-                        matrix[row, row] = 1
-                    elif i == nrho - 1:
-                        for k, weight in _local_derivative(rho, i, 1):
-                            matrix[row, k * ny + j] += weight / zh
-                    else:
-                        for k, weight in _local_derivative(rho, i, 2):
-                            matrix[row, k * ny + j] += rho[i] * weight / zh
-                        for k, weight in _local_derivative(y, j, 2):
-                            matrix[row, i * ny + k] += zh * weight / fhat
-                        matrix[row, row] -= zh * wave**2 / fhat
-            self.factors.append(SparseLU.from_matrix(matrix.tocsc()))
-        self.inverse = FourierBlockInverse(self.shape, 1, self.factors)
+        rho = grid.r
+        s = 1 - rho
+        fhat = 1 + s + s**2 - Q2 * s**3
+        radial = diags(rho / zh) @ _derivative(rho, 2)
+        transverse = _derivative(grid.y, 2)
+        interior = np.ones((nrho, ny))
+        interior[[0, -1]] = 0
+        interior[:, [0, -1]] = 0
+        active = diags(interior.ravel())
+        weight = diags((interior * (zh / fhat[:, None])).ravel())
+        # The wall values take precedence at the two corners of the AdS boundary
+        uv = np.zeros_like(interior)
+        uv[-1, 1:-1] = 1
+        boundary = diags(uv.ravel()) @ kron(_derivative(rho, 1) / zh, eye(ny))
+        boundary += diags((1 - interior - uv).ravel())
+        base = boundary + active @ kron(radial, eye(ny)) + weight @ kron(eye(nrho), transverse)
+        waves = 2 * np.pi * np.arange(nx // 2 + 1) / grid.length
+        self.inverses = [sparse_inverse(base - k**2 * weight) for k in waves]
 
     def apply_into(self, values, out):
-        self.inverse.apply_into(values, out)
+        out[:] = solve_modes(values.reshape(self.shape), 1, self.inverses).ravel()
 
 
-def _local_derivative(nodes, index, order):
-    count = min(5, len(nodes))
-    start = min(max(index - count // 2, 0), len(nodes) - count)
-    indices = np.arange(start, start + count)
-    return zip(indices, _stencil_weights(nodes[indices], nodes[index], order))
-
-
-@njit(cache=True)
-def _scale_into(values, factor, out):
-    for i in range(values.size):
-        out.flat[i] = factor * values.flat[i]
-
-
-@njit(cache=True)
-def _offset_into(values, offset, out):
-    for i in range(values.size):
-        out.flat[i] = values.flat[i] + offset
-
-
-@njit(cache=True)
-def _subtract_anchor_into(values, out):
-    nr, nx, ny = values.shape
-    for i in range(nr):
-        for j in range(nx):
-            anchor = values[i, j, ny // 2]
-            for k in range(ny):
-                out[i, j, k] = values[i, j, k] - anchor
+def _derivative(nodes, order):
+    rows = np.zeros((len(nodes), len(nodes)))
+    for i, point in enumerate(nodes):
+        indices = _stencil_indices(len(nodes), i, count=5)
+        rows[i, indices] = _stencil_weights(nodes[indices], point, order)
+    return csr_matrix(rows)

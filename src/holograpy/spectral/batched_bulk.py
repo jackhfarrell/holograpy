@@ -19,7 +19,6 @@ def _panel_grid(grid, selected):
     local.Dr = grid.Dr[selected, selected]
     local.Drr = grid.Drr[selected, selected]
     local.interior = slice(None, -1)
-    local.radial_bounds = np.tile(np.array([0, len(local.r)], dtype=np.int64), (len(local.r), 1))
     local.radial_interfaces = np.empty((0, 2), dtype=np.int64)
     matrices = list(grid.real_matrices)
     for index in (0, 2, 3):
@@ -44,7 +43,7 @@ class BatchedDisplacementBulk:
     def __init__(self, grid, parameters):
         self.reference = RNReference.from_parameters(parameters)
         self.current = None
-        selections = [slice(int(a), int(b)) for a, b in np.unique(grid.radial_bounds, axis=0)]
+        selections = [slice(p.start - 1, p.stop - 1) for p in grid.channel.radial_patches]
         largest = max(selections, key=lambda s: s.stop - s.start)
         template = _panel_grid(grid, largest)
         real = MetricWorkspace.workspace(template)

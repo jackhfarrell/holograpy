@@ -3,7 +3,7 @@
 from typing import NamedTuple
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator, cg
+from scipy.sparse.linalg import LinearOperator
 
 from .spectral._charged import ChargedBoundaryResult, solve_charged_boundary_current
 from .spectral._maxwell import BoundaryCurrentResult, solve_neutral_boundary_current
@@ -13,6 +13,7 @@ from .spectral._stokes import (
     _StokesPreconditioner,
     solve_charged_horizon,
 )
+from .spectral.linalg import conjugate_gradient
 
 
 class FluxProfiles(NamedTuple):
@@ -160,16 +161,16 @@ def horizon_transport(background, *, nx=33, ny=90, rtol=1e-12):
         pre.apply_into(full(u, 0.0), out)
         return drop(out)
 
-    A = LinearOperator((n, n), matvec=lambda u: drop(s.apply(full(u, 0.0))))
-    M = LinearOperator((n, n), matvec=precondition)
+    A = LinearOperator((n, n), matvec=lambda u: drop(s.apply(full(u, 0.0))), dtype=float)
+    M = LinearOperator((n, n), matvec=precondition, dtype=float)
     source = -s.variations(np.zeros(s.shape), np.broadcast_to(s.linear, s.shape)).copy()
     out = []
     for qv, qc in ((1.0, 0.0), (0.0, 1.0)):
         rhs = -drop(s.apply(full(np.zeros(n), qv)).copy()) + qc * drop(source)
-        u, info = cg(A, rhs, M=M, rtol=rtol, atol=0, maxiter=4000)
-        if info:
+        solved = conjugate_gradient(A, rhs, M, rtol=rtol, atol=0, maxiter=4000)
+        if not solved.converged:
             raise RuntimeError("CG did not converge")
-        x = full(u, qv)
+        x = full(solved.solution, qv)
         v = s.velocity(s.stream(x[: s.stream_size])).copy()
         # Subtract the charge carried by the flow to isolate the relative electric current
         psi = s.stream(x[s.stream_size :]) + qc * s.linear

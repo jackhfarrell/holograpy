@@ -10,6 +10,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ._grid2d import ChannelGrid
+from .fourier import differentiate
 
 
 class ScalarDerivatives3D(NamedTuple):
@@ -158,42 +159,21 @@ class DomainGrid(PeriodicGrid):
         if nodal is None:
             nodal = np.empty_like(values)
         V, W, R, RR, Y, YY, X = self.real_matrices
-        if self.block_contractions:
-            from .modal_contract import radial_jets, transverse_jets
-
-            radial_jets(values, V, R, RR, self.radial_bounds, scratch, out.dx, out.dxx)
-            transverse_jets(
-                scratch,
-                out.dx,
-                out.dxx,
-                W,
-                Y,
-                YY,
-                self.transverse_bounds,
-                nodal,
-                out.dy,
-                out.dyy,
-                out.dr,
-                out.dry,
-                out.drr,
-            )
-        else:
-            columns = values.reshape(len(self.r), -1)
-            work = scratch.reshape(len(self.r), -1)
-            np.matmul(V, columns, out=work)
-            np.matmul(scratch, W.T, out=nodal)
-            np.matmul(scratch, Y.T, out=out.dy)
-            np.matmul(scratch, YY.T, out=out.dyy)
-            np.matmul(R, columns, out=work)
-            np.matmul(scratch, W.T, out=out.dr)
-            np.matmul(scratch, Y.T, out=out.dry)
-            np.matmul(RR, columns, out=work)
-            np.matmul(scratch, W.T, out=out.drr)
-        fourier = self.fourier_derivatives
-        if fourier is not None and fourier.enabled:
-            fourier.differentiate_into(nodal, out.dx, out.dxx)
-            fourier.differentiate_into(out.dr, out.drx)
-            fourier.differentiate_into(out.dy, out.dxy)
+        columns = values.reshape(len(self.r), -1)
+        work = scratch.reshape(len(self.r), -1)
+        np.matmul(V, columns, out=work)
+        np.matmul(scratch, W.T, out=nodal)
+        np.matmul(scratch, Y.T, out=out.dy)
+        np.matmul(scratch, YY.T, out=out.dyy)
+        np.matmul(R, columns, out=work)
+        np.matmul(scratch, W.T, out=out.dr)
+        np.matmul(scratch, Y.T, out=out.dry)
+        np.matmul(RR, columns, out=work)
+        np.matmul(scratch, W.T, out=out.drr)
+        if self.wave is not None:
+            differentiate(nodal, self.wave, out.dx, out.dxx)
+            differentiate(out.dr, self.wave, out.drx)
+            differentiate(out.dy, self.wave, out.dxy)
         else:
             np.matmul(X, nodal, out=out.dx)
             np.matmul(X, out.dx, out=out.dxx)
@@ -299,16 +279,8 @@ def make_grid(
     grid.channel, grid.full_channel = channel, full_channel
     grid.half = half
     grid.prepare()
-    from .modal_contract import bounds
-
-    grid.radial_bounds = bounds(grid.channel.radial_patches, len(grid.r), offset=1)
-    grid.transverse_bounds = bounds(grid.channel.transverse_patches, len(grid.y))
-    grid.block_contractions = nx >= 65
-    grid.fourier_derivatives = None
-    if grid.block_contractions:
-        from .fourier import FourierDerivatives
-
-        grid.fourier_derivatives = FourierDerivatives(nx, length)
+    # On short strips four dense products cost less than three forward and four inverse FFTs
+    grid.wave = 2 * np.pi / length * np.arange(nx // 2 + 1)[None, :, None] if nx > 257 else None
     grid.width_cosines = tuple(float(c) for c in width_cosines)
     grid.width_sines = tuple(float(c) for c in width_sines)
     grid.center_cosines = tuple(float(c) for c in center_cosines)
@@ -345,4 +317,4 @@ def transfer_fields(source, values, target):
     projector = _periodic_projection(
         target.x, source.x, source.length, min(len(source.x), len(target.x)) // 2
     )
-    return np.ascontiguousarray(np.einsum("jx,arxy->arjy", projector, transferred))
+    return np.ascontiguousarray(projector @ transferred)
