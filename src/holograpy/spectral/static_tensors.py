@@ -7,15 +7,15 @@ forms dGamma and Ricci without using the harmonic reduction.
 """
 
 import numpy as np
-from numba import njit
 
+from .._cache import kernel
 from .static_metric import HESSIAN
 
 SPATIAL = ((1, 1), (1, 2), (1, 3), (2, 2), (2, 3), (3, 3))
 STATIC = ((0, 0),) + SPATIAL
 
 
-@njit(cache=True)
+@kernel()
 def invert_static_metric(metric, inverse):
     """Invert the symmetric spatial block by cofactors, without a pointwise LAPACK call.
 
@@ -41,7 +41,7 @@ def invert_static_metric(metric, inverse):
     inverse[2, 3] = inverse[3, 2] = (g_xr * g_xy - g_xx * g_ry) / determinant
 
 
-@njit(cache=True)
+@kernel()
 def compute_christoffel_symbols(metric_gradient, inverse, lowered_connection, connection):
     """Lower the leading index first, then raise it once per symmetric pair.
 
@@ -66,7 +66,7 @@ def compute_christoffel_symbols(metric_gradient, inverse, lowered_connection, co
             connection[a, c, b] = connection[a, b, c]
 
 
-@njit(cache=True)
+@kernel()
 def differentiate_inverse_metric(metric_gradient, inverse, inverse_gradient):
     """Differentiate the inverse metric, retaining a raised index for the Ricci terms.
 
@@ -92,7 +92,7 @@ def differentiate_inverse_metric(metric_gradient, inverse, inverse_gradient):
     return raised_gradient
 
 
-@njit(cache=True)
+@kernel()
 def compute_deturck_vector(inverse, connection, reference_connection, deturck_vector):
     """Trace the connection difference with the physical inverse metric.
 
@@ -111,7 +111,7 @@ def compute_deturck_vector(inverse, connection, reference_connection, deturck_ve
             )
 
 
-@njit(cache=True)
+@kernel()
 def differentiate_christoffel_symbols(
     metric_gradient,
     metric_hessian,
@@ -152,7 +152,7 @@ def differentiate_christoffel_symbols(
                 connection_gradient[k, a, c, b] = connection_gradient[k, a, b, c]
 
 
-@njit(cache=True)
+@kernel()
 def compute_ricci_tensor(connection, connection_gradient, ricci_tensor):
     """Contract the connection and its derivatives to obtain the ungauged Ricci tensor.
 
@@ -172,7 +172,7 @@ def compute_ricci_tensor(connection, connection_gradient, ricci_tensor):
         ricci_tensor[a, b] = ricci_tensor[b, a] = value
 
 
-@njit(cache=True)
+@kernel()
 def compute_harmonic_ricci(
     metric,
     metric_gradient,
@@ -242,7 +242,7 @@ def compute_harmonic_ricci(
         harmonic_ricci[a, b] = harmonic_ricci[b, a] = value
 
 
-@njit(cache=True)
+@kernel()
 def add_einstein_maxwell_terms(
     metric, inverse, inverse_gradient, connection, potential, volume, L, coupling, einstein_tensor
 ):

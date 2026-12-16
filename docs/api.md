@@ -67,4 +67,6 @@ At neutrality, `hp.neutral_profile(wave, depth)` evaluates the independent maste
 
 ## Kernel cache
 
-holograpy compiles its kernels with Numba and caches them under the user cache directory, or under `NUMBA_CACHE_DIR` if that is set. The cache folder is named after `hp.KERNEL_SOURCE_DIGEST`, a SHA-256 hash of the package source, so editing any kernel invalidates the cache. The same digest can label results by the exact solver that produced them.
+holograpy uses Numba's normal cache location, which you can set with `NUMBA_CACHE_DIR` before starting Python. When you change a compiled helper or a field layout constant, the next Python process recompiles the kernels that share those sources, including callers in other modules. Edits to the public API or transport solvers leave the compiled kernels available for reuse.
+
+For reproducible benchmarks, `hp.KERNEL_SOURCE_DIGEST` identifies the full Python package source by its SHA-256 hash. This digest changes even when an edit leaves the compiled kernels untouched.

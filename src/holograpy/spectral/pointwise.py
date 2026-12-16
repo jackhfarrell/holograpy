@@ -3,8 +3,9 @@
 from typing import NamedTuple
 
 import numpy as np
-from numba import njit, prange
+from numba import prange
 
+from .._cache import kernel
 from . import layout
 from .static_metric import SpatialJet, evaluate_static_metric
 from .static_tensors import (
@@ -70,7 +71,7 @@ class PhysicalTensors(NamedTuple):
         return cls(*(np.empty((n,) + (4,) * rank) for rank in (2, 2, 3, 1, 2, 0, 1, 0)))
 
 
-@njit(cache=True, inline="always")
+@kernel(inline="always")
 def _field_component(derivatives, background, field, component, local_r, ix, iy):
     """Read a panel component with an optional complex-step perturbation.
 
@@ -89,7 +90,7 @@ def _field_component(derivatives, background, field, component, local_r, ix, iy)
     return background[field, component, local_r, ix, iy] + (1j * layout.COMPLEX_STEP) * value
 
 
-@njit(cache=True)
+@kernel()
 def _spatial_jet(derivatives, background, field, local_r, ix, iy):
     """Permute the modal panel into the spatial order of the metric.
 
@@ -115,7 +116,7 @@ def _spatial_jet(derivatives, background, field, local_r, ix, iy):
     )
 
 
-@njit(cache=True)
+@kernel()
 def field_jets_at(derivatives, background, local_r, ix, iy):
     """Collect the eight field jets at one collocation point.
 
@@ -138,7 +139,7 @@ def field_jets_at(derivatives, background, local_r, ix, iy):
     )
 
 
-@njit(cache=True)
+@kernel()
 def assemble_wall_equations(
     rows, side, r, zh, L, fields, inverse, connection, deturck_vector, potential
 ):
@@ -170,7 +171,7 @@ def assemble_wall_equations(
     rows[layout.LOG_V] = L**3 * zh * zh / z**3 * normal_y * inverse[0, 0] * normal_flux
 
 
-@njit(cache=True)
+@kernel()
 def assemble_bulk_equations(rows, r, zh, einstein_tensor, maxwell_divergence):
     """Remove the known polar and conformal weights from the eight equations.
 
@@ -192,7 +193,7 @@ def assemble_bulk_equations(rows, r, zh, einstein_tensor, maxwell_divergence):
     rows[layout.LOG_V] = zh * zh / r * maxwell_divergence
 
 
-@njit(cache=True, parallel=True)
+@kernel(parallel=True)
 def evaluate_equilibrium_panel(
     geometry,
     derivatives,

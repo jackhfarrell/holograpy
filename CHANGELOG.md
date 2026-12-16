@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep Numba's cache settings unchanged when importing holograpy. Compiled kernels can be reused after unrelated package edits, while changes to their helpers or field layout still invalidate cached callers. `KERNEL_SOURCE_DIGEST` continues to identify the full package source for benchmarks.
+
 ## 0.2.0
 
 `Background.mean_charge_density()` now reports the conserved charge in one period of an accepted equilibrium, divided by the period times the mean channel width. The new [numerical methods guide](docs/numerics.md) explains how the solvers compute the equilibrium and currents, and how to check the spatial resolution of the resulting profiles.

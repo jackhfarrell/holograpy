@@ -9,8 +9,10 @@ import operator
 from typing import NamedTuple
 
 import numpy as np
-from numba import njit, types
+from numba import types
 from numba.extending import overload
+
+from .._cache import kernel
 
 
 class SpatialJet(NamedTuple):
@@ -77,7 +79,7 @@ def _overload_jet_product(a, b):
         return multiply
 
 
-@njit(cache=True)
+@kernel()
 def jet_exp(field):
     """Apply the exponential chain rule to the spatial gradient and Hessian."""
     exponential = np.exp(field.value)
@@ -95,7 +97,7 @@ def jet_exp(field):
     )
 
 
-@njit(cache=True)
+@kernel()
 def radial_jet(value, dr, drr):
     """Embed a purely radial function in the spatial jet basis."""
     return SpatialJet(value, 0.0, dr, 0.0, 0.0, 0.0, 0.0, drr, 0.0, 0.0)
@@ -105,7 +107,7 @@ def radial_jet(value, dr, drr):
 HESSIAN = ((0, 0, 0, 0), (0, 4, 5, 6), (0, 5, 7, 8), (0, 6, 8, 9))
 
 
-@njit(cache=True)
+@kernel()
 def evaluate_static_metric(
     fields, map_gradient, planar_factors, r, mu, metric, metric_gradient, metric_hessian
 ):

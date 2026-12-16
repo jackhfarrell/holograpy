@@ -3,27 +3,27 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from shutil import copyfile
 
 
 def test_nested_kernel_change_invalidates_cached_caller(tmp_path):
     package = tmp_path / "holograpy"
-    package.mkdir()
-    source = Path(__file__).parents[1] / "src" / "holograpy" / "_cache.py"
-    (package / "_cache.py").write_text(source.read_text())
-    (package / "__init__.py").write_text("from . import _cache\n")
     spectral = package / "spectral"
-    spectral.mkdir()
+    spectral.mkdir(parents=True)
+    source = Path(__file__).parents[1] / "src" / "holograpy" / "_cache.py"
+    copyfile(source, package / "_cache.py")
+    init = package / "__init__.py"
+    init.write_text("from ._cache import KERNEL_SOURCE_DIGEST\n")
     (spectral / "__init__.py").touch()
-    dependency = spectral / "dependency.py"
+    dependency = spectral / "static_metric.py"
     dependency.write_text(
-        "from numba import njit\n@njit(cache=True)\ndef value(x):\n    return x + 1\n"
+        "from .._cache import kernel\n@kernel()\ndef value(x):\n    return x + 1\n"
     )
-    caller = package / "caller.py"
+    caller = spectral / "pointwise.py"
     caller.write_text(
-        "from numba import njit\nfrom .spectral.dependency import value\n"
-        "@njit(cache=True)\ndef evaluate(x):\n    return 2 * value(x)\n"
+        "from .._cache import kernel\nfrom .static_metric import value\n"
+        "@kernel()\ndef evaluate(x):\n    return 2 * value(x)\n"
     )
-    stamp = caller.stat().st_mtime_ns
     environment = dict(
         os.environ,
         PYTHONPATH=str(tmp_path),
@@ -34,10 +34,21 @@ def test_nested_kernel_change_invalidates_cached_caller(tmp_path):
     )
 
     def evaluate():
-        command = (
-            "import json, os; from holograpy.caller import evaluate; "
-            "print(json.dumps(dict(value=evaluate(3), cache=os.environ['NUMBA_CACHE_DIR'])))"
-        )
+        command = """
+import json
+import os
+import numba
+
+base = os.environ["NUMBA_CACHE_DIR"]
+from holograpy import KERNEL_SOURCE_DIGEST
+from holograpy.spectral.pointwise import evaluate
+
+assert os.environ["NUMBA_CACHE_DIR"] == numba.config.CACHE_DIR == base
+value = evaluate(3)
+stats = evaluate.stats
+print(json.dumps(dict(value=value, digest=KERNEL_SOURCE_DIGEST,
+                      hits=sum(stats.cache_hits.values()), path=stats.cache_path)))
+"""
         result = subprocess.run(
             [sys.executable, "-B", "-c", command],
             env=environment,
@@ -49,11 +60,14 @@ def test_nested_kernel_change_invalidates_cached_caller(tmp_path):
         return json.loads(result.stdout.splitlines()[-1])
 
     first = evaluate()
+    assert first["value"] == 8 and first["hits"] == 0
+    assert Path(first["path"]).is_relative_to(tmp_path / "cache")
+
+    init.write_text(init.read_text() + "# Unrelated package edit\n")
+    warm = evaluate()
+    assert warm["digest"] != first["digest"]
+    assert warm["value"] == 8 and warm["hits"] == 1
+
     dependency.write_text(dependency.read_text().replace("x + 1", "x + 2"))
-    second = evaluate()
-    assert caller.stat().st_mtime_ns == stamp
-    assert first["value"] == 8
-    assert second["value"] == 10
-    assert first["cache"] != second["cache"]
-    assert Path(first["cache"]).parent == tmp_path / "cache"
-    assert Path(second["cache"]).parent == tmp_path / "cache"
+    changed = evaluate()
+    assert changed["value"] == 10 and changed["hits"] == 0

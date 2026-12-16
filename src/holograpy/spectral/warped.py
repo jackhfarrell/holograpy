@@ -1,8 +1,8 @@
 """Pull back the planar brane by Y=C(r,x)+H(r,x)y, leaving (t,x,r) fixed."""
 
 import numpy as np
-from numba import njit
 
+from .._cache import kernel
 from .static_metric import HESSIAN, SpatialJet, radial_jet
 
 
@@ -176,7 +176,7 @@ def _decaying_wall_profile(radius, x, zh, length, cosines, sines):
     )
 
 
-@njit(cache=True)
+@kernel()
 def _affine_jet(center, width, y):
     """Form the jet of the center displacement plus the width factor times y."""
     return SpatialJet(
@@ -193,7 +193,7 @@ def _affine_jet(center, width, y):
     )
 
 
-@njit(cache=True)
+@kernel()
 def transverse_map_gradient(profiles, r, y):
     """The only nontrivial Jacobian row is dY, whose Hessian supplies third derivatives.
 
@@ -211,7 +211,7 @@ def transverse_map_gradient(profiles, r, y):
     )
 
 
-@njit(cache=True)
+@kernel()
 def pull_back_rn_connection(
     planar_connection, map_gradient, reference_connection, reference_gradient
 ):
