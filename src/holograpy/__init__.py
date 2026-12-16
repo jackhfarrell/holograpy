@@ -22,7 +22,6 @@ __all__ = [
     "Channel",
     "ChargedBoundaryResult",
     "HorizonResponse",
-    "KERNEL_SOURCE_DIGEST",
     "Mesh",
     "Parameters",
     "RNReference",
@@ -36,4 +35,6 @@ __all__ = [
     "neutral_profile",
     "planar_response",
     "solve_background",
+    # The Numba cache and benchmark results share this SHA-256 hash of the package source.
+    "KERNEL_SOURCE_DIGEST",
 ]
