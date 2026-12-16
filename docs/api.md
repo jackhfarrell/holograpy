@@ -56,7 +56,7 @@ The equilibrium nodes `background.grid.r` omit the horizon. Both boundary solver
 | --- | --- |
 | `hp.neutral_current(background, drive=1.0, ...)` | At neutrality, `cartesian_current` at the boundary and `section_current` at each radial and longitudinal point. Valid when `converged` is true. |
 | `hp.charged_current(background, drive=1.0, ...)` | At finite density and zero thermal drive, `cartesian_current` and `cartesian_heat_current` at the boundary, and both section fluxes at each radial and longitudinal point, from the coupled bulk response. `converged` checks the collocation solves. Only refining the transport grid checks the spatial profiles. |
-| `hp.driven_current(background, drive=1.0, ...)` | In a charged channel at zero thermal drive, `current` and `heat_current` on the horizon with their stream functions, and `current_variation`, `wall_leakage`, and `power_mismatch`. Valid when `info == 0`. Raises `ValueError` for a charged straight strip, which has no finite steady response. `hp.fixed_current` is the same function. |
+| `hp.driven_current(background, drive=1.0, ...)` | In a charged channel at zero thermal drive, `current` and `heat_current` on the horizon with their stream functions, and `current_variation`, `wall_leakage`, and `power_mismatch`. Valid when `info == 0`. Raises `ValueError` for a charged straight strip with conserved momentum, where both `kw` and `inverse_slip` are zero. `hp.fixed_current` is the same function. |
 | `hp.horizon_transport(background, nx=33, ny=90, rtol=1e-12)` | Profiles at unit velocity flux and at unit electric flux, each with the longitudinal velocity and the relative current. Raises `RuntimeError` if conjugate gradients fail. |
 
 ## Planar response

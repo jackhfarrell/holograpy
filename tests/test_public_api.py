@@ -77,6 +77,22 @@ def test_public_checkpoint_and_rejection(tmp_path, charged_background):
             solve(restored)
 
 
+@pytest.mark.parametrize("has_history", [True, False])
+def test_legacy_empty_newton_history(tmp_path, charged_background, has_history):
+    path = tmp_path / "flat.npz"
+    charged_background.save(path)
+    with np.load(path) as archive:
+        data = {key: archive[key] for key in archive.files if key != "history"}
+    if has_history:
+        # The 0.1.0 recycled solver saved a vector when no correction was needed.
+        data["history"] = np.empty(0)
+    np.savez(path, **data)
+
+    restored = hp.load_background(path).require_accepted()
+    assert restored.history.shape == (0, 5)
+    assert not restored.history.flags.writeable
+
+
 def test_recycled_newton_matches_default(charged_background):
     channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25))
     mesh = hp.Mesh((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), 5)

@@ -54,7 +54,7 @@ def save_background(path, problem, fields, report, history=None, *, compressed=T
         bulk=fields.bulk,
         metadata=json.dumps(metadata),
         diagnostics=json.dumps(report),
-        history=np.asarray(history) if history is not None else [],
+        history=np.asarray(history) if history is not None else np.empty((0, 5)),
     )
 
 
@@ -72,7 +72,10 @@ def load_background(path, *, operators=True, with_report=False):
         extras = ()
         if with_report:
             diagnostics = json.loads(str(saved["diagnostics"])) if "diagnostics" in saved else {}
-            history = saved["history"] if "history" in saved else np.empty(0)
+            history = saved.get("history")
+            # Older checkpoints may omit the history or store an empty vector.
+            if history is None or history.size == 0:
+                history = np.empty((0, 5))
             extras = (diagnostics, history)
         source_parameters = dict(metadata["parameters"])
         if source_parameters.get("kw") and metadata.get("wall_source") != "chi=kw*x":

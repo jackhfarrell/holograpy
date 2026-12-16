@@ -15,15 +15,15 @@ The figure shows the bulk metric in a narrow rippled channel at $\mu/T=5$, and t
 
 ## Quick start
 
-holograpy needs Python 3.12 or later. It can be installed from github
+holograpy requires Python 3.12 or later. To install it from GitHub, run
 
 ```sh
 python3 -m pip install git+https://github.com/jackhfarrell/holograpy
 ```
 
-or it can be installed locally with `python3 -m pip install .` from the root of a repo clone. 
+If you already have a local checkout, run `python3 -m pip install .` from the repository root.
 
-As a little example, we could take a neutral channel at $T=0.5$ whose upper wall is $y = 1.25 + 0.00125\cos x$. The lower wall is just its mirror image. The following code snippet computes the equilibrium metric and then the total boundary current at unit electric field:
+Consider a neutral channel at $T=0.5$ whose upper wall is $y = 1.25 + 0.00125\cos x$ and whose lower wall is its mirror image. The following example computes the equilibrium metric and then the total boundary current at unit electric field.
 
 ```python
 from math import pi

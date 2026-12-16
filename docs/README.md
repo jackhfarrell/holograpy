@@ -35,7 +35,9 @@ A ripple can satisfy the equations at the collocation points and still be poorly
 
 Every transport solver calls `require_accepted()` first and raises an error for a failed background. A failed solve can still be saved and reloaded, so its fields, Newton history, and `diagnostics` remain available for inspection.
 
-`recycled=True` selects a second Newton–Krylov solver. It keeps its Krylov basis in single precision and folds a few directions from each GMRES cycle back into the preconditioner. It converges to the same equilibrium, and the paper uses it for the larger meshes.
+If you want to change the coefficients before continuing, call `seed = background.editable_copy()` and edit `seed.fields.bulk`. The original coefficients and Newton history are read-only. Since the original checks apply only to the original fields, pass the edited seed to `hp.solve_background` and check the new solution before computing transport.
+
+By default, each Newton step uses restarted GMRES. With `recycled=True`, SciPy's LGMRES reuses up to three correction directions across cycles and Newton steps, within the same `restart` budget. Both solvers use double precision and apply the same [Newton convergence test](numerics.md#krylov-iteration-and-line-search).
 
 ## Transport
 
@@ -51,9 +53,12 @@ In a charged channel, the field drives the fluid as well. The included checkpoin
 
 ```python
 charged = hp.load_background("examples/data/wall-slice.npz")
+print(charged.mean_charge_density())
 flow = hp.driven_current(charged, drive=1.0, longitudinal_points=25, transverse_intervals=48)
 assert flow.info == 0
 ```
+
+`charged.mean_charge_density()` divides the conserved charge in one period by the projected area, which is the period times the mean channel width.
 
 `flow.current` and `flow.heat_current` are the electric and heat current densities in mapped horizon coordinates. The [figure script](https://github.com/jackhfarrell/holograpy/blob/main/examples/plot_wall_slice.py) converts them to Cartesian components. Their integrals across the channel do not change with radius, so integrating them gives the DC fluxes at the boundary.
 

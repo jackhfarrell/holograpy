@@ -2,15 +2,20 @@
 
 ## 0.2.0
 
-- Evaluate the metric and Einstein–Maxwell equations together on each radial patch, and reuse planar factors across nearby Fourier modes on large grids.
-- Make the coefficients and Newton history of solved and loaded backgrounds read-only. Use `background.editable_copy()` to prepare a continuation seed, which carries no prior acceptance record.
-- Distinguish the equilibrium radius `r` from the squared radius `rho` in transport. Code that accesses a transport grid directly should use `rho` and `D_rho` in place of `r` and `Dr`.
-- Separate the horizon and bulk transport solves, with a shared reconstruction of Cartesian boundary currents. The [numerical methods](docs/numerics.md) explain how to check spatial resolution.
-- Add `Background.mean_charge_density()` to report the total conserved charge of an accepted background divided by its projected area.
-- Simplify the spectral solvers by removing unused internal options and consolidating the checks of the Einstein–Maxwell equations.
-- Fix Newton callbacks so they run only after an accepted step and report the residual of the updated fields.
-- Count GMRES iterations across all cycles in both Newton solvers. The recycled solver previously reported Jacobian products in callbacks and `Background.history`.
-- Record failed Newton attempts with zero damping and report the reason when GMRES fails. If the initial fields already satisfy the tolerance, `Background.history` has shape `(0, 5)`.
+`Background.mean_charge_density()` now reports the conserved charge in one period of an accepted equilibrium, divided by the period times the mean channel width. The new [numerical methods guide](docs/numerics.md) explains how the solvers compute the equilibrium and currents, and how to check the spatial resolution of the resulting profiles.
+
+### Upgrading from 0.1.0
+
+- Solved and loaded backgrounds now have read-only coefficients and Newton histories. For ordinary continuation, pass the background or checkpoint directly as `seed`. To modify the fields first, call `seed = background.editable_copy()`, edit `seed.fields.bulk`, then solve again with `seed=seed`. The copy carries no prior acceptance record.
+- If you access a transport grid directly, replace `grid.r` and `grid.Dr` with `grid.rho` and `grid.D_rho`, since transport uses the squared radius. The equilibrium grid still uses `background.grid.r`, and both boundary current results still expose `rho`.
+- Newton callbacks now run only after accepted steps and report the updated residual, while the corresponding history row records the residual before the step. Both solvers count Krylov directions across all cycles, where the old recycled solver counted Jacobian products. Existing checkpoints retain their recorded counts.
+
+### Solvers and diagnostics
+
+- With `recycled=True`, SciPy LGMRES now retains up to three correction directions between cycles and Newton steps. Both Newton solvers use double precision.
+- Failed Newton attempts have zero damping in `Background.history`, and `diagnostics["root_reason"]` records why the solve stopped. An empty history has shape `(0, 5)`, including when an older checkpoint omits it or stores an empty vector.
+- The equilibrium solver evaluates the metric and Einstein–Maxwell equations together on each radial patch. It builds the planar preconditioner only when a Newton correction is needed and shares factorizations across nearby high Fourier modes on large grids.
+- The horizon and bulk transport solves are separate, with a common reconstruction of Cartesian boundary currents for neutral and charged channels.
 
 ## 0.1.0
 

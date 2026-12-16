@@ -37,7 +37,11 @@ dev = ["pytest>=8", "ruff>=0.12"]
 path = "src/holograpy/__init__.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "docs", "examples", "README.md", "CHANGELOG.md", "LICENSE"]
+include = [
+    "/src", "/tests", "/examples", "/docs",
+    "/mkdocs.yml", "/requirements-docs.txt", "/scripts/docs.py",
+    "/README.md", "/CHANGELOG.md", "/LICENSE",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
