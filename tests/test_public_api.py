@@ -1,10 +1,12 @@
 from math import pi
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 import holograpy as hp
+from holograpy.spectral.preconditioning import RNPreconditioner
 
 
 def test_physical_wall_harmonics():
@@ -152,6 +154,25 @@ def test_neutral_ripple():
     charged = hp.charged_current(dilute, transverse_intervals=48, atol=1e-8)
     assert charged.converged
     np.testing.assert_allclose(charged.cartesian_current, flow.cartesian_current, atol=2e-8)
+
+
+@pytest.mark.parametrize("recycled", [False, True])
+def test_rn_setup_only_for_newton_corrections(recycled):
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25, cosines=(0.00125,)))
+    mesh = hp.Mesh((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), 5)
+    options = dict(T=0.5, mu=0.2, mesh=mesh, recycled=recycled)
+    with patch.object(
+        RNPreconditioner, "__init__", autospec=True, side_effect=RNPreconditioner.__init__
+    ) as setup:
+        stopped = hp.solve_background(channel, max_steps=0, **options)
+        assert stopped.diagnostics["root_reason"] == "maximum Newton steps"
+        setup.assert_not_called()
+        solved = hp.solve_background(channel, **options)
+        assert solved.converged and len(solved.history) >= 2
+        setup.assert_called_once()
+        seeded = hp.solve_background(channel, seed=solved, **options)
+        assert seeded.converged and len(seeded.history) == 0
+        setup.assert_called_once()
 
 
 @pytest.mark.parametrize("recycled, restart", [(False, 25), (False, 1), (True, 1)])

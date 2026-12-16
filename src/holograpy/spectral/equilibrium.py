@@ -118,10 +118,13 @@ def solve_equilibrium(problem, fields, *, tolerance, max_steps, restart, cycles,
     from .preconditioning import RNPreconditioner
 
     restart = min(restart, problem.size)
-    krylov = GMRESWorkspace.allocate(problem.size, restart)
-    inverse = RNPreconditioner(problem)
+    krylov = inverse = None
 
     def solve_linear(rhs, correction, maximum, merit, iteration):
+        nonlocal krylov, inverse
+        if krylov is None:
+            inverse = RNPreconditioner(problem)
+            krylov = GMRESWorkspace.allocate(problem.size, restart)
         result = gmres_into(
             problem.jvp_into,
             rhs,

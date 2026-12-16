@@ -11,7 +11,7 @@ import numpy as np
 from numba import get_num_threads, get_thread_id, njit, prange
 from numba.typed import List
 from scipy.linalg import qr
-from scipy.sparse import lil_matrix
+from scipy.sparse import csc_matrix
 
 from ._stencils import _stencil_indices, _stencil_weights
 from .linalg import RealFourier, SparseLU, _sparse_solve
@@ -172,14 +172,10 @@ class RNPreconditioner:
         modal = grid.channel.modal_matrices
         self.radial_projection = np.ascontiguousarray(modal.Ir[1:, 1:])
         self.transverse_projection = np.ascontiguousarray(modal.Iy.T)
-        self.radial_patches = tuple(
-            slice(p.start - 1, p.stop - 1) for p in grid.channel.radial_patches
-        )
-        self.transverse_patches = grid.channel.transverse_patches
-        self.radial_stencils = _derivatives(grid.r, self.radial_patches, stencil_points, even=True)
-        self.transverse_stencils = _derivatives(grid.y, self.transverse_patches, stencil_points)
-        coefficients = _rn_coefficients(problem)
-        polynomial = tuple(self._differential_operator(coefficients, k) for k in range(3))
+        patches = tuple(slice(p.start - 1, p.stop - 1) for p in grid.channel.radial_patches)
+        radial = _derivatives(grid.r, patches, stencil_points, even=True)
+        transverse = _derivatives(grid.y, grid.channel.transverse_patches, stencil_points)
+        polynomial = _differential_operator(problem, _rn_coefficients(problem), radial, transverse)
         maximum = len(grid.x) // 2
         if len(grid.x) < 65:
             selected = list(range(maximum + 1))
@@ -267,120 +263,94 @@ class RNPreconditioner:
             np.copyto(target[7], vector.reshape(self.shape)[7])
         return out
 
-    def _differential_operator(self, coefficients, power):
-        """Assemble the coefficient of (ik)**power in the strip operator."""
-        bulk, wall = coefficients
-        constant, linear, quadratic = int(power == 0), int(power == 1), int(power == 2)
-        grid, p = self.problem.grid, self.problem.parameters
-        nr, ny = len(grid.r), len(grid.y)
-        points = nr * ny
-        matrix = lil_matrix((8 * points, 8 * points), dtype=complex)
-        radial, transverse = self.radial_stencils, self.transverse_stencils
-        for i in range(nr - 1):
-            ri, dr, drr = radial[i]
-            for j in range(ny):
-                yj, dy, dyy = transverse[j]
-                for equation in range(8):
-                    row = equation * points + i * ny + j
-                    local = {}
-                    for field in range(8):
-                        if not _same_block(equation, field):
-                            continue
-                        c = bulk[i, equation, field]
-                        _add(
-                            local,
-                            field * points + i * ny + j,
-                            constant * c[0] + linear * c[2] + quadratic * c[5],
-                        )
-                        for k, d, dd in zip(ri, dr, drr):
-                            _add(
-                                local,
-                                field * points + k * ny + j,
-                                constant * c[1] * d + constant * c[4] * dd,
-                            )
-                        for k, d, dd in zip(yj, dy, dyy):
-                            _add(
-                                local,
-                                field * points + i * ny + k,
-                                constant * c[3] * d + constant * c[6] * dd,
-                            )
-                    _set_row(matrix, row, local)
-        for side, j in enumerate((0, ny - 1)):
-            for i in range(nr - 1):
-                if side == 0 and grid.half:
-                    for equation in range(8):
-                        row = equation * points + i * ny + j
-                        scale = constant * (
-                            1 / self.problem.reference.zh if equation in (4, 5) else 1
-                        )
-                        if equation in (5, 6):
-                            _set_row(matrix, row, {row: scale})
-                        else:
-                            yj, dy, _ = transverse[j]
-                            _set_row(
-                                matrix,
-                                row,
-                                {equation * points + i * ny + k: scale * d for k, d in zip(yj, dy)},
-                            )
+
+def _differential_operator(problem, coefficients, radial, transverse):
+    """Assemble the three coefficients of the strip operator in powers of ik."""
+    grid = problem.grid
+    bulk, wall = coefficients
+    nr, ny = len(grid.r), len(grid.y)
+    size = 8 * nr * ny
+    index = np.arange(size, dtype=np.int32).reshape(8, nr, ny)
+    fields = 7 if problem.parameters.mu == 0 else 8
+    terms = [[], [], []]
+
+    def add(row, column, value, power=0):
+        if not np.any(value):
+            return
+        row, column, value = np.broadcast_arrays(row, column, value)
+        keep = value != 0
+        terms[power].append((row[keep], column[keep], value[keep]))
+
+    # At a patch corner the radial matching equations take precedence
+    interior = np.ones(nr, bool)
+    interior[-1] = False
+    interior[grid.radial_interfaces] = False
+    active = np.ones(ny, bool)
+    active[[0, -1]] = False
+    active[grid.transverse_interfaces] = False
+    radii = np.flatnonzero(interior)
+    ri, dr, drr = radial
+    yj, dy, dyy = transverse
+
+    def equations(coef, columns, *, boundary=False):
+        i, j = np.repeat(radii, len(columns)), np.tile(columns, len(radii))
+        for equation in range(fields):
+            row = index[equation, i, j]
+            for field in range(8):
+                if not _same_block(equation, field):
                     continue
-                ri, dr, _ = radial[i]
-                yj, dy, _ = transverse[j]
-                for equation in range(8):
-                    row = equation * points + i * ny + j
-                    local = {}
-                    for field in range(8):
-                        if not _same_block(equation, field):
-                            continue
-                        c = wall[side, i, equation, field]
-                        _add(local, field * points + i * ny + j, constant * c[0] + linear * c[2])
-                        for k, d in zip(ri, dr):
-                            _add(local, field * points + k * ny + j, constant * c[1] * d)
-                        for k, d in zip(yj, dy):
-                            _add(local, field * points + i * ny + k, constant * c[3] * d)
-                    _set_row(matrix, row, local)
-        for field in range(8):
-            factor = constant * (1 / self.problem.reference.zh if field in (4, 5) else 1)
-            for j in range(ny):
-                row = field * points + (nr - 1) * ny + j
-                _set_row(matrix, row, {row: factor})
-        for left, right in zip(self.transverse_patches[:-1], self.transverse_patches[1:]):
-            j, k = left.stop - 1, right.start
-            for field in range(8):
-                factor = constant * (1 / self.problem.reference.zh if field in (4, 5) else 1)
-                for i in range(nr - 1):
-                    row = field * points + i * ny + j
-                    _set_row(
-                        matrix,
-                        row,
-                        {field * points + i * ny + j: factor, field * points + i * ny + k: -factor},
-                    )
-                    local = {}
-                    for position, sign in ((j, 1), (k, -1)):
-                        yj, dy, _ = transverse[position]
-                        for ell, d in zip(yj, dy):
-                            _add(local, field * points + i * ny + ell, factor * sign * d)
-                    _set_row(matrix, field * points + i * ny + k, local)
-        for left, right in zip(self.radial_patches[:-1], self.radial_patches[1:]):
-            i, k = left.stop - 1, right.start
-            for field in range(8):
-                factor = constant * (1 / self.problem.reference.zh if field in (4, 5) else 1)
-                for j in range(ny):
-                    row = field * points + i * ny + j
-                    _set_row(
-                        matrix,
-                        row,
-                        {field * points + i * ny + j: factor, field * points + k * ny + j: -factor},
-                    )
-                    local = {}
-                    for position, sign in ((i, 1), (k, -1)):
-                        ri, dr, _ = radial[position]
-                        for ell, d in zip(ri, dr):
-                            _add(local, field * points + ell * ny + j, factor * sign * d)
-                    _set_row(matrix, field * points + k * ny + j, local)
-        if p.mu == 0:
-            for point in range(points):
-                _set_row(matrix, 7 * points + point, {7 * points + point: constant})
-        return matrix.tocsc()
+                c = coef[:, equation, field]
+                if not np.any(c):
+                    continue
+                c = c[i].T
+                col = index[field, i, j]
+                add(row, col, c[2], 1)
+                radial_values = c[1, :, None] * dr[i]
+                transverse_values = c[3, :, None] * dy[j]
+                if not boundary:
+                    add(row, col, c[5], 2)
+                    radial_values += c[4, :, None] * drr[i]
+                    transverse_values += c[6, :, None] * dyy[j]
+                add(row, col, c[0] + radial_values[:, 0] + transverse_values[:, 0])
+                add(row[:, None], index[field, ri[i, 1:], j[:, None]], radial_values[:, 1:])
+                add(row[:, None], index[field, i[:, None], yj[j, 1:]], transverse_values[:, 1:])
+
+    equations(bulk, np.flatnonzero(active))
+    if not grid.half:
+        equations(wall[0], [0], boundary=True)
+    equations(wall[1], [ny - 1], boundary=True)
+
+    def match(rows, interfaces, nodes, derivative, scale):
+        for left, right in interfaces:
+            add(rows[left], rows[left], scale)
+            add(rows[left], rows[right], -scale)
+            for k, sign in ((left, 1), (right, -1)):
+                add(rows[right], rows[nodes[k]], sign * scale * derivative[k, :, None])
+
+    for field in range(fields):
+        scale = 1 / problem.reference.zh if field in (4, 5) else 1
+        rows = index[field]
+        add(rows[-1], rows[-1], scale)
+        if grid.half:
+            row = rows[radii, 0]
+            if field in (5, 6):
+                add(row, row, scale)
+            else:
+                add(row[:, None], rows[radii[:, None], yj[0]], scale * dy[0])
+        match(rows[interior].T, grid.transverse_interfaces, yj, dy, scale)
+        match(rows, grid.radial_interfaces, ri, dr, scale)
+    if fields == 7:
+        add(index[7], index[7], 1)
+
+    def assemble(entries):
+        if not entries:
+            return csc_matrix((size, size))
+        row, column, data = map(np.concatenate, zip(*entries))
+        matrix = csc_matrix((data, (row, column)), shape=(size, size))
+        matrix.eliminate_zeros()
+        return matrix
+
+    return tuple(assemble(entries) for entries in terms)
 
 
 def _homogeneous_factors(factors):
@@ -405,7 +375,10 @@ def _same_block(equation, field):
 
 
 def _derivatives(nodes, patches, count, *, even=False):
-    rows = [None] * len(nodes)
+    shape = (len(nodes), count)
+    columns = np.zeros(shape, dtype=np.int32)
+    d = np.zeros(shape)
+    dd = np.zeros(shape)
     for patch in patches:
         selected = nodes[patch]
         coordinate = selected**2 if even else selected
@@ -416,19 +389,15 @@ def _derivatives(nodes, patches, count, *, even=False):
             if even:
                 second = 2 * first + 4 * point * second
                 first = 2 * selected[local] * first
-            rows[patch.start + local] = (patch.start + indices, first, second)
-    return rows
-
-
-def _add(row, index, value):
-    if value != 0:
-        row[index] = row.get(index, 0) + value
-
-
-def _set_row(matrix, index, entries):
-    keep = {column: value for column, value in entries.items() if value != 0}
-    matrix.rows[index] = list(keep)
-    matrix.data[index] = list(keep.values())
+            # Put the center first so the two stencils sum in a fixed order
+            center = local - indices[0]
+            for weights in (indices, first, second):
+                weights[0], weights[center] = weights[center], weights[0]
+            row = patch.start + local
+            columns[row, : len(indices)] = patch.start + indices
+            d[row, : len(indices)] = first
+            dd[row, : len(indices)] = second
+    return columns, d, dd
 
 
 def _rn_coefficients(problem):

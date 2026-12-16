@@ -12,7 +12,6 @@ from .spectral.equilibrium import ChannelProblem, Fields, solve_equilibrium
 from .spectral.grid import transfer_fields
 from .spectral.inexact_newton import solve_recycled
 from .spectral.parameters import Parameters
-from .spectral.preconditioning import RecycledPreconditioner, RNPreconditioner
 from .spectral.validation import diagnose
 from .spectral.wall_axion import solve_wall
 
@@ -124,11 +123,9 @@ def solve_background(
     problem = ChannelProblem(grid, parameters, batched_jets=True)
     state = _seed_fields(seed, grid)
     if recycled:
-        inverse = RecycledPreconditioner(RNPreconditioner(problem), rank=6)
         result = solve_recycled(
             problem,
             state,
-            inverse,
             tolerance=tolerance,
             inner=restart,
             max_steps=max_steps,
@@ -136,7 +133,6 @@ def solve_background(
             linear_fraction=0.05,
             callback=callback,
         )
-        del inverse
     else:
         result = solve_equilibrium(
             problem,

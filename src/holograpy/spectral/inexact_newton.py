@@ -6,6 +6,7 @@ import numpy as np
 
 from .equilibrium import _newton
 from .linalg import GMRESWorkspace, gmres_into
+from .preconditioning import RecycledPreconditioner, RNPreconditioner
 
 logger = logging.getLogger(__name__)
 
@@ -13,7 +14,6 @@ logger = logging.getLogger(__name__)
 def solve_recycled(
     problem,
     fields,
-    inverse,
     *,
     tolerance=1e-6,
     max_steps=40,
@@ -32,13 +32,14 @@ def solve_recycled(
     """
     if not 0 < linear_fraction < 1:
         raise ValueError("The inexact linear fraction must lie between zero and one")
-    workspace = None
+    workspace = inverse = None
 
     def solve_linear(rhs, correction, maximum, merit, iteration):
-        nonlocal workspace
+        nonlocal workspace, inverse
         if linear_rounds <= 0 or inner <= 0:
             return 0, merit, "iteration limit"
         if workspace is None:
+            inverse = RecycledPreconditioner(RNPreconditioner(problem), rank=6)
             workspace = GMRESWorkspace.allocate(problem.size, inner, basis_dtype=np.float32)
         iterations = 0
         for cycle in range(linear_rounds):
