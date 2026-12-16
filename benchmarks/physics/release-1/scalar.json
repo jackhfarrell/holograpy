@@ -1,0 +1,141 @@
+{
+  "case": "scalar",
+  "source": "363992e691bf6f4a13f3e75e5ae34ae5a2f898f50c961d4fea62d50c431c5665",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "versions": [
+    "3.12.14",
+    "2.3.5",
+    "1.18.1",
+    "0.68.1"
+  ],
+  "warmup": 0.9499442500527948,
+  "samples": [
+    {
+      "seconds": 0.8055223340634257,
+      "peak_mib": 289.5,
+      "counts": {
+        "residual": 3,
+        "setup": 1,
+        "inverse": 16,
+        "jvp": 16,
+        "gmres": 12
+      },
+      "times": {
+        "residual": 0.04774045874364674,
+        "setup": 0.1890403749421239,
+        "inverse": 0.07479433272965252,
+        "jvp": 0.2844099986832589,
+        "gmres": 0.31642424990423024
+      }
+    },
+    {
+      "seconds": 0.7983606250490993,
+      "peak_mib": 291.8125,
+      "counts": {
+        "residual": 3,
+        "setup": 1,
+        "inverse": 16,
+        "jvp": 16,
+        "gmres": 12
+      },
+      "times": {
+        "residual": 0.04671966703608632,
+        "setup": 0.18799574999138713,
+        "inverse": 0.0746538310777396,
+        "jvp": 0.2832090014126152,
+        "gmres": 0.31557116680778563
+      }
+    },
+    {
+      "seconds": 0.8161375420168042,
+      "peak_mib": 294.125,
+      "counts": {
+        "residual": 3,
+        "setup": 1,
+        "inverse": 16,
+        "jvp": 16,
+        "gmres": 12
+      },
+      "times": {
+        "residual": 0.047563208965584636,
+        "setup": 0.19254425005055964,
+        "inverse": 0.07729154056869447,
+        "jvp": 0.2915924587287009,
+        "gmres": 0.3254835831467062
+      }
+    }
+  ],
+  "size": 34320,
+  "newton": 2,
+  "krylov": 12,
+  "history": [
+    [
+      0.0,
+      0.0019495101450621136,
+      4.0,
+      2.2769856566383427e-05,
+      1.0
+    ],
+    [
+      1.0,
+      3.0563394844693528e-06,
+      8.0,
+      2.4518822099317697e-09,
+      1.0
+    ]
+  ],
+  "diagnostics": {
+    "solved": {
+      "einstein_max": 7.506708486190122e-05,
+      "deturck_max": 1.588845460501995e-06,
+      "maxwell_max": 1.0210286344768412e-06,
+      "junction_max": 1.1029683678790912e-07,
+      "insulation_max": 1.0049459403025052e-12,
+      "einstein_peak": [
+        0.99498743710662,
+        0.0,
+        1.25
+      ],
+      "deturck_peak": [
+        0.6347930304670617,
+        2.8999316802367323,
+        1.1625
+      ]
+    },
+    "horizon": {
+      "einstein_max": 3.5807750522981163e-05,
+      "deturck_max": 1.0543301308001578e-06,
+      "junction_max": 2.6194030423713563e-08
+    },
+    "fourier_relative_tail": 2.1070370714455565e-11,
+    "dense": {
+      "einstein_max": 7.506708486190122e-05,
+      "deturck_max": 1.8143447335373466e-06,
+      "maxwell_max": 1.080085123462723e-06,
+      "junction_max": 1.1153184600535732e-07,
+      "insulation_max": 1.0247508906426932e-12,
+      "einstein_peak": [
+        0.99498743710662,
+        0.0,
+        1.25
+      ],
+      "deturck_peak": [
+        0.6954340674096222,
+        3.015928947446201,
+        1.1625
+      ]
+    },
+    "dense_horizon": {
+      "einstein_max": 3.5807750522981163e-05,
+      "deturck_max": 1.0696204794760047e-06,
+      "junction_max": 2.6194026641492777e-08
+    },
+    "accepted_background": true,
+    "physics_accepted": true,
+    "root_converged": true,
+    "root_reason": "assembled tolerance",
+    "root_residual": 3.0252492997181966e-10,
+    "root_tolerance": 1e-08
+  },
+  "passed": true
+}

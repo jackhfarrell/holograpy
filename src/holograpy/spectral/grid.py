@@ -1,97 +1,84 @@
-"""Periodic channel grid in (r,x,y).
+"""Equilibrium in (r, x, y) and transport in (rho, x, y), with rho = r².
 
 The horizon is r=0 and the AdS boundary is r=1. The wall map gives the physical
 position Y=center(x)+h(x)*y for -width/2 <= y <= width/2.
 """
 
-from dataclasses import dataclass, replace
-from typing import NamedTuple
+from dataclasses import dataclass
 
 import numpy as np
 
-from ._grid2d import ChannelGrid
+from .chebyshev import ChebyshevAxis, lobatto, modal_axis
 from .fourier import differentiate
-
-
-class ScalarDerivatives3D(NamedTuple):
-    """First and second derivatives of a scalar on (r,x,y)."""
-
-    dr: np.ndarray
-    dx: np.ndarray
-    dy: np.ndarray
-    drr: np.ndarray
-    dxx: np.ndarray
-    dyy: np.ndarray
-    drx: np.ndarray
-    dry: np.ndarray
-    dxy: np.ndarray
-
-    @classmethod
-    def workspace(cls, shape, dtype=float):
-        """Allocate buffers for all nine derivatives."""
-        return cls(*(np.empty(shape, dtype=dtype) for _ in range(9)))
+from .layout import ScalarDerivatives3D
 
 
 @dataclass
 class PeriodicGrid:
-    """Channel coordinates, physical derivatives and transverse weights."""
+    """Nodal transport grid, including the horizon and AdS boundary.
 
-    r: np.ndarray
+    :ivar rho: Squared radius, increasing from zero to one.
+    :ivar D_rho: Derivative with respect to rho acting on nodal values.
+    :ivar integration_weights: Quadrature weights for the computational width.
+    """
+
+    rho: np.ndarray
     x: np.ndarray
     y: np.ndarray
-    Dr: np.ndarray
-    Drr: np.ndarray
+    D_rho: np.ndarray
     Dx: np.ndarray
     Dy: np.ndarray
-    Dyy: np.ndarray
-    h: np.ndarray
-    dh: np.ndarray
     length: float
     width: float
     integration_weights: np.ndarray
-    radial_sampling: str
-    interior: slice
-    horizon_weights: np.ndarray
     logical_y: np.ndarray
-    wall_grading: float = 0.0
+    h: np.ndarray
+    dh: np.ndarray
+    center: np.ndarray
+    dcenter: np.ndarray
 
     @classmethod
     def periodic(cls, radial_intervals, longitudinal_points, transverse_intervals, length, width):
-        """Build the Lobatto grid for transport, including the horizon and both walls."""
+        """Build the Lobatto grid for transport, including the horizon and both walls.
+
+        :param radial_intervals: Number of Lobatto intervals in squared radius.
+        :param longitudinal_points: Odd number of longitudinal grid points.
+        :param transverse_intervals: Number of intervals across the full channel.
+        :param length: Longitudinal period.
+        :param width: Mean channel width.
+        :returns: Nodal grid with the undeformed channel map.
+        :raises ValueError: If the periodic resolution or strip dimensions are invalid.
+        """
         x, Dx = _fourier_axis(longitudinal_points, length, width)
-        base = ChannelGrid.chebyshev(radial_intervals, transverse_intervals, width)
-        horizon = np.zeros(len(base.r))
-        horizon[0] = 1
-        eta = 2 * base.y / width
+        rho, D_rho = lobatto(radial_intervals, 0.0, 1.0)
+        y, Dy = lobatto(transverse_intervals, -width / 2, width / 2)
         return cls(
-            r=base.r,
-            x=x,
-            y=width / 2 * eta,
-            Dr=base.Dr,
-            Drr=base.Dr @ base.Dr,
-            Dx=Dx,
-            Dy=base.Dy,
-            Dyy=base.Dy @ base.Dy,
-            h=np.ones_like(x),
-            dh=np.zeros_like(x),
-            length=length,
-            width=width,
-            integration_weights=_transverse_weights(base.y),
-            radial_sampling="lobatto",
-            interior=slice(1, -1),
-            horizon_weights=horizon,
-            logical_y=eta,
+            rho,
+            x,
+            y,
+            D_rho,
+            Dx,
+            Dy,
+            length,
+            width,
+            _transverse_weights(y),
+            2 * y / width,
+            np.ones_like(x),
+            np.zeros_like(x),
+            np.zeros_like(x),
+            np.zeros_like(x),
         )
 
 
-def _fourier_axis(n, length, width):
-    if n % 2 != 1 or n < 3:
+def _fourier_axis(point_count, length, width):
+    """Return centered periodic nodes and their dense Fourier derivative matrix."""
+    if point_count % 2 != 1 or point_count < 3:
         raise ValueError("longitudinal_points must be odd and at least 3")
     if length <= 0 or width <= 0:
         raise ValueError("length and width must be positive")
-    x = length * (np.arange(n) - n // 2) / n
-    offset = np.arange(n)[:, None] - np.arange(n)[None, :]
-    phase = np.pi * offset / n
+    x = length * (np.arange(point_count) - point_count // 2) / point_count
+    offset = np.arange(point_count)[:, None] - np.arange(point_count)[None, :]
+    phase = np.pi * offset / point_count
     np.fill_diagonal(phase, 1)
     sign = np.where(offset % 2 == 0, 1.0, -1.0)
     Dx = (np.pi / length) * sign / np.sin(phase)
@@ -100,7 +87,7 @@ def _fourier_axis(n, length, width):
 
 
 def _transverse_weights(nodes):
-    """Integrate the Chebyshev interpolant across one transverse patch."""
+    """Return weights integrating the Chebyshev interpolant over the transverse patch."""
     count = len(nodes)
     width = nodes[-1] - nodes[0]
     scaled = 2 * (nodes - nodes[0]) / width - 1
@@ -112,84 +99,131 @@ def _transverse_weights(nodes):
     return np.linalg.solve(basis, moments)
 
 
-class DomainGrid(PeriodicGrid):
-    """Keep small corner modes in the patch coefficients so nodal roundoff cannot swamp them."""
+@dataclass
+class DomainGrid:
+    """Modal equilibrium on the solved strip, retaining the full mesh for checkpoints."""
 
-    def prepare(self):
-        """Set up the modal contractions and interface indices."""
-        m = self.channel.modal_matrices
-        if m is None:
-            raise ValueError("The maintained equilibrium grid uses modal domains")
-        matrices = (m.Vr[1:, 1:], m.Vy, m.Dr[1:, 1:], m.Drr[1:, 1:], m.Dy, m.Dyy, self.Dx)
-        self.real_matrices = tuple(np.ascontiguousarray(a) for a in matrices)
-        self.radial_interfaces = np.array(
-            [
-                (a.stop - 2, b.start - 1)
-                for a, b in zip(self.channel.radial_patches[:-1], self.channel.radial_patches[1:])
-            ],
-            dtype=np.int64,
-        ).reshape(-1, 2)
-        self.transverse_interfaces = np.array(
-            [
-                (a.stop - 1, b.start)
-                for a, b in zip(
-                    self.channel.transverse_patches[:-1], self.channel.transverse_patches[1:]
-                )
-            ],
-            dtype=np.int64,
-        ).reshape(-1, 2)
-        return self
+    radial: ChebyshevAxis
+    transverse: ChebyshevAxis
+    transverse_orders: tuple
+    transverse_breaks: tuple
+    x: np.ndarray
+    Dx: np.ndarray
+    length: float
+    width: float
+    half: bool
+    h: np.ndarray
+    dh: np.ndarray
+    center: np.ndarray
+    dcenter: np.ndarray
+    width_cosines: tuple
+    width_sines: tuple
+    center_cosines: tuple
+    center_sines: tuple
+    warp_roughness: bool
+    wave: np.ndarray | None
+
+    @property
+    def r(self):
+        """Physical radius at the collocation points, excluding the horizon."""
+        return self.radial.nodes
+
+    @property
+    def D_r(self):
+        """Map radial coefficients to first derivatives with respect to r."""
+        return self.radial.D
+
+    @property
+    def D_rr(self):
+        """Map radial coefficients to second derivatives with respect to r."""
+        return self.radial.DD
+
+    @property
+    def y(self):
+        """Return the transverse nodes on the solved part of the strip."""
+        return self.transverse.nodes
 
     def evaluate(self, values):
-        """Evaluate modal coefficients at the nodes."""
-        m = self.real_matrices
-        temporary = m[0] @ values.reshape(len(self.r), -1)
-        return temporary.reshape(values.shape) @ m[1].T
+        """Evaluate modal coefficients at the nodes.
+
+        :param values: Modal coefficients of one scalar field.
+        :returns: Field values in (r, x, y) order.
+        """
+        temporary = self.radial.V @ values.reshape(len(self.r), -1)
+        return temporary.reshape(values.shape) @ self.transverse.V.T
 
     def differentiate(self, values):
-        """Differentiate one scalar field in the modal basis."""
+        """Differentiate one scalar field in the modal basis.
+
+        :param values: Modal coefficients of one scalar field.
+        :returns: First and second derivatives in the physical coordinates.
+        """
         return self.differentiate_into(
             values, ScalarDerivatives3D.workspace(values.shape, np.result_type(values, float))
         )
 
-    def differentiate_into(self, values, out, *, scratch=None, nodal=None):
-        """Evaluate a patch field and its derivatives, using scratch for the modal contractions."""
+    def differentiate_into(self, values, out, *, scratch=None, nodal=None, patch=None):
+        """Evaluate a patch field and its derivatives, using scratch for the modal contractions.
+
+        :param values: Modal coefficients for the requested radial extent.
+        :param out: Buffers for the nine derivatives.
+        :param scratch: Optional work array with the same shape as the field.
+        :param nodal: Optional destination for the undifferentiated field.
+        :param patch: Radial slice corresponding to the supplied coefficients, or the full grid if
+            omitted.
+        :returns: The supplied derivative buffers filled at the collocation nodes.
+        """
         if scratch is None:
             scratch = np.empty_like(values)
         if nodal is None:
             nodal = np.empty_like(values)
-        V, W, R, RR, Y, YY, X = self.real_matrices
-        columns = values.reshape(len(self.r), -1)
-        work = scratch.reshape(len(self.r), -1)
-        np.matmul(V, columns, out=work)
-        np.matmul(scratch, W.T, out=nodal)
-        np.matmul(scratch, Y.T, out=out.dy)
-        np.matmul(scratch, YY.T, out=out.dyy)
-        np.matmul(R, columns, out=work)
-        np.matmul(scratch, W.T, out=out.dr)
-        np.matmul(scratch, Y.T, out=out.dry)
-        np.matmul(RR, columns, out=work)
-        np.matmul(scratch, W.T, out=out.drr)
+        radial_values, radial_first, radial_second = self.radial.V, self.D_r, self.D_rr
+        transverse_values, transverse_first, transverse_second = (
+            self.transverse.V,
+            self.transverse.D,
+            self.transverse.DD,
+        )
+        longitudinal_first = self.Dx
+        if patch is not None:
+            radial_values, radial_first, radial_second = (
+                radial_values[patch, patch],
+                radial_first[patch, patch],
+                radial_second[patch, patch],
+            )
+        columns = values.reshape(len(values), -1)
+        work = scratch.reshape(len(values), -1)
+        np.matmul(radial_values, columns, out=work)
+        np.matmul(scratch, transverse_values.T, out=nodal)
+        np.matmul(scratch, transverse_first.T, out=out.dy)
+        np.matmul(scratch, transverse_second.T, out=out.dyy)
+        np.matmul(radial_first, columns, out=work)
+        np.matmul(scratch, transverse_values.T, out=out.dr)
+        np.matmul(scratch, transverse_first.T, out=out.dry)
+        np.matmul(radial_second, columns, out=work)
+        np.matmul(scratch, transverse_values.T, out=out.drr)
         if self.wave is not None:
             differentiate(nodal, self.wave, out.dx, out.dxx)
             differentiate(out.dr, self.wave, out.drx)
             differentiate(out.dy, self.wave, out.dxy)
         else:
-            np.matmul(X, nodal, out=out.dx)
-            np.matmul(X, out.dx, out=out.dxx)
-            np.matmul(X, out.dr, out=out.drx)
-            np.matmul(X, out.dy, out=out.dxy)
+            np.matmul(longitudinal_first, nodal, out=out.dx)
+            np.matmul(longitudinal_first, out.dx, out=out.dxx)
+            np.matmul(longitudinal_first, out.dr, out=out.drx)
+            np.matmul(longitudinal_first, out.dy, out=out.dxy)
         return out
 
     def horizon_values(self, values, axis=0):
-        """Extrapolate patch coefficients along the radial axis to get the field at the
-        horizon.
+        """Evaluate the radial trace at the horizon and the transverse modes at their nodes.
+
+        :param values: Modal coefficients with transverse modes on the final axis.
+        :param axis: Axis carrying the radial modes.
+        :returns: Horizon trace evaluated at the transverse nodes.
         """
         weights = np.zeros(len(self.r))
-        count = self.channel.radial_patches[0].stop - 1
+        count = self.radial.patches[0].stop
         weights[:count] = (-1.0) ** np.arange(count)
         trace = np.tensordot(weights, values, axes=(0, axis))
-        return trace @ self.channel.modal_matrices.Vy.T
+        return trace @ self.transverse.V.T
 
 
 def make_grid(
@@ -208,97 +242,74 @@ def make_grid(
     center_cosines=(),
     center_sines=(),
 ):
-    """Match radial patches in rho=r² and transverse patches on [-1, 1].
+    """Build a piecewise Chebyshev grid in squared radius and normalized transverse position.
 
-    The width harmonics are fractions of the full mean width, while the center harmonics are
-    displacements in units of length. A half strip requires mirror symmetry. With
-    warp_roughness, the short wall modes decay into the reference geometry.
+    :param radial_orders: Polynomial orders of the radial patches.
+    :param radial_breaks: Patch boundaries in squared radius.
+    :param transverse_orders: Polynomial orders across the full strip.
+    :param transverse_breaks: Patch boundaries in the normalized transverse coordinate.
+    :param nx: Odd number of longitudinal grid points.
+    :param length: Longitudinal period.
+    :param width: Mean channel width.
+    :param half: Solve only the reflection-symmetric upper half.
+    :param width_cosines: Cosine amplitudes of the fractional width variation.
+    :param width_sines: Sine amplitudes of the fractional width variation.
+    :param warp_roughness: Extend the wall deformation into the bulk with radial decay.
+    :param center_cosines: Cosine displacements of the centerline.
+    :param center_sines: Sine displacements of the centerline.
+    :returns: Equilibrium grid with patch operators and the projected wall map.
+    :raises ValueError: If the geometry, sampling or reflection constraints are inconsistent.
     """
     if (center_cosines or center_sines) and half:
         raise ValueError("A moving centerline requires the full transverse strip")
     if (center_cosines or center_sines) and not warp_roughness:
         raise ValueError("Centerline modes require the affine warped reference")
-    channel = ChannelGrid.radial_domains(radial_orders, radial_breaks, 8, width)
-    channel = channel.with_wall_domains(transverse_orders, transverse_breaks).as_modal()
-    full_channel = channel
+    orders, breaks = tuple(transverse_orders), tuple(transverse_breaks)
     if half:
-        from ._grid2d import ModalMatrices
-
-        middle = len(channel.transverse_patches) // 2
-        if abs(channel.transverse_breaks[middle]) > 1e-14:
+        middle = len(orders) // 2
+        if abs(breaks[middle]) > 1e-14:
             raise ValueError("Reflection needs a patch boundary at the center")
-        positive = channel.transverse_patches[middle:]
-        start = positive[0].start
-        selected = slice(start, len(channel.y))
-        m = channel.modal_matrices
-        channel = replace(
-            channel,
-            y=channel.y[selected],
-            Dy=channel.Dy[selected, selected],
-            Dyy=channel.Dyy[selected, selected],
-            modal_matrices=ModalMatrices(
-                m.Vr,
-                m.Vy[selected, selected],
-                m.Dr,
-                m.Drr,
-                m.Dy[selected, selected],
-                m.Dyy[selected, selected],
-                m.Ir,
-                m.Iy[selected, selected],
-            ),
-            transverse_patches=tuple(slice(p.start - start, p.stop - start) for p in positive),
-            transverse_breaks=channel.transverse_breaks[middle:],
-            transverse_intervals=channel.transverse_intervals[middle:],
-        )
+        orders, breaks = orders[middle:], breaks[middle:]
+    radial = modal_axis(radial_orders, radial_breaks)
+    transverse = modal_axis(orders, breaks, width=width)
     x, Dx = _fourier_axis(nx, length, width)
-    h = channel_height_profile(x, length, width_cosines, width_sines)
-    if np.any(h <= 0):
-        raise ValueError("h(x) must return positive values on the periodic grid")
-    weights = np.empty(len(channel.y))
-    for patch in channel.transverse_patches:
-        weights[patch] = _transverse_weights(channel.y[patch])
-    grid = DomainGrid(
-        r=channel.r[1:],
-        x=x,
-        y=channel.y,
-        Dr=channel.Dr[1:, 1:],
-        Drr=channel.Drr[1:, 1:],
-        Dx=Dx,
-        Dy=channel.Dy,
-        Dyy=channel.Dyy,
-        h=h,
-        dh=Dx @ h,
-        length=length,
-        width=width,
-        integration_weights=weights,
-        radial_sampling="even-radau",
-        interior=slice(None, -1),
-        horizon_weights=channel.horizon_weights,
-        logical_y=2 * channel.y / width,
+    width_cosines, width_sines, center_cosines, center_sines = (
+        tuple(map(float, modes))
+        for modes in (width_cosines, width_sines, center_cosines, center_sines)
     )
-    grid.channel, grid.full_channel = channel, full_channel
-    grid.half = half
-    grid.prepare()
-    # On short strips four dense products cost less than three forward and four inverse FFTs
-    grid.wave = 2 * np.pi / length * np.arange(nx // 2 + 1)[None, :, None] if nx > 257 else None
-    grid.width_cosines = tuple(float(c) for c in width_cosines)
-    grid.width_sines = tuple(float(c) for c in width_sines)
-    grid.center_cosines = tuple(float(c) for c in center_cosines)
-    grid.center_sines = tuple(float(c) for c in center_sines)
-    grid.center = channel_height_profile(grid.x, length, center_cosines, center_sines) - 1
-    grid.dcenter = grid.Dx @ grid.center
-    grid.warp_roughness = bool(warp_roughness)
-    return grid
+    deformation = _wall_displacement(x, length, width_cosines, width_sines)
+    center = _wall_displacement(x, length, center_cosines, center_sines)
+    if np.any(1 + deformation <= 0):
+        raise ValueError("h(x) must return positive values on the periodic grid")
+    # On short strips four dense products cost less than seven FFTs
+    wave = 2 * np.pi / length * np.arange(nx // 2 + 1)[None, :, None] if nx > 257 else None
+    return DomainGrid(
+        radial,
+        transverse,
+        tuple(transverse_orders),
+        tuple(transverse_breaks),
+        x,
+        Dx,
+        length,
+        width,
+        half,
+        1 + deformation,
+        Dx @ deformation,
+        center,
+        Dx @ center,
+        width_cosines,
+        width_sines,
+        center_cosines,
+        center_sines,
+        bool(warp_roughness),
+        wave,
+    )
 
 
-def channel_height_profile(x, length, cosines=(), sines=()):
-    """Return the width factor h(x) for walls at Y=±W*h(x)/2.
-
-    The first Fourier coefficient multiplies harmonic one, and the amplitudes are fractions
-    of the full reference width W.
-    """
+def _wall_displacement(x, length, cosines, sines):
+    """Keep the displacement separate from the unit background, even for tiny ripples."""
     phase = 2 * np.pi * np.asarray(x) / length
-    profile = np.ones_like(phase)
+    profile = np.zeros_like(phase)
     for mode, coefficient in enumerate(cosines, 1):
         profile = profile + coefficient * np.cos(mode * phase)
     for mode, coefficient in enumerate(sines, 1):
@@ -307,14 +318,18 @@ def channel_height_profile(x, length, cosines=(), sines=()):
 
 
 def transfer_fields(source, values, target):
-    """Restrict the polynomials before splitting patches or changing the Fourier grid."""
-    from ._periodic import _periodic_projection
+    """Restrict the polynomials before splitting patches or changing the Fourier grid.
+
+    :param source: Original equilibrium grid.
+    :param values: Modal fields in checkpoint order.
+    :param target: New grid with compatible patch boundaries.
+    :returns: Contiguous modal fields on the target grid.
+    """
+    from .fourier import projection
     from .restriction import restrict
 
-    transferred = restrict(source.channel, target.channel, values)
-    if transferred is None:
-        raise ValueError("Refinement must keep each new patch inside one old patch")
-    projector = _periodic_projection(
+    transferred = restrict(source, target, values)
+    projector = projection(
         target.x, source.x, source.length, min(len(source.x), len(target.x)) // 2
     )
     return np.ascontiguousarray(projector @ transferred)

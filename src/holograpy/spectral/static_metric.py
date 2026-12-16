@@ -1,323 +1,176 @@
-"""Build physical metric derivatives without temporary arrays over the grid.
+"""The regular static ansatz, in coordinates (t,x,r,y), with rho=r².
 
-We use (t,x,r,y), z=zh*(1-r²) and Y=h(x)y, with fields (theta,lZ,lX,lY,U,F,B,lV), and
-evaluate only for 0<r<1. Each scalar stores its value, four first derivatives and sixteen
-second derivatives.
+A SpatialJet holds the ten independent entries of a static scalar through second
+order. Only the point kernel uses this algebra. Its coefficients can be real
+or complex, including the imaginary variation of the complete metric.
 """
 
+import operator
 from typing import NamedTuple
 
 import numpy as np
-from numba import get_num_threads, get_thread_id, njit, prange
+from numba import njit, types
+from numba.extending import overload
 
 
-class MetricJets(NamedTuple):
-    """Metric and electric derivatives at the flattened active points."""
-
-    metric: np.ndarray
-    first: np.ndarray
-    second: np.ndarray
-    potential_first: np.ndarray
-    potential_second: np.ndarray
-    volume: np.ndarray
-
-    @classmethod
-    def workspace(cls, count, dtype=float):
-        """Only spatial second derivatives enter the static metric equations."""
-        return cls(
-            np.empty((count, 4, 4), dtype),
-            np.empty((count, 4, 4, 4), dtype),
-            np.empty((count, 3, 3, 4, 4), dtype),
-            np.empty((count, 4, 4), dtype),
-            np.empty((count, 4, 4, 4), dtype),
-            np.empty(count, dtype),
-        )
+class SpatialJet(NamedTuple):
+    value: float
+    dx: float
+    dr: float
+    dy: float
+    dxx: float
+    dxr: float
+    dxy: float
+    drr: float
+    dry: float
+    dyy: float
 
 
-class MetricJetScratch(NamedTuple):
-    """One set of scalar derivative buffers per Numba thread."""
-
-    jets: np.ndarray
-
-    @classmethod
-    def workspace(cls, dtype=float):
-        """Allocate one scalar derivative array per Numba thread."""
-        return cls(np.empty((get_num_threads(), 30, 21), dtype))
+def _is_jet(t):
+    """Recognize the Numba tuple type for a spatial jet."""
+    return isinstance(t, types.BaseNamedTuple) and t.instance_class is SpatialJet
 
 
-@njit(cache=True, parallel=True)
-def static_metric_jets(
-    radius,
-    transverse,
-    height,
-    slope,
-    height_second,
-    height_third,
-    values,
-    derivatives,
-    radial_start,
-    zh,
-    Q2,
-    mu,
-    L,
-    out,
-    scratch,
-    geometry=None,
-):
-    """Evaluate metric derivatives from the nodal fields.
+@overload(operator.add)
+def _overload_jet_addition(a, b):
+    """Specialize addition only when both operands are spatial jets."""
+    if _is_jet(a) and _is_jet(b):
 
-    The derivative array has shape (8,9,nr,nx,ny), with components in dr, dx, dy, drr, dxx,
-    dyy, drx, dry, dxy order, and radial_start is the first radial index to evaluate. Each
-    call overwrites out and scratch.
-    """
-    for point in prange(len(out.volume)):
-        _metric_point(
-            point,
-            radius,
-            transverse,
-            height,
-            slope,
-            height_second,
-            height_third,
-            values,
-            derivatives,
-            radial_start,
-            zh,
-            Q2,
-            mu,
-            L,
-            out,
-            scratch,
-            -1,
-            geometry,
-        )
+        def add(a, b):
+            """Add the two values, gradients and Hessians componentwise."""
+            return SpatialJet(
+                a.value + b.value,
+                a.dx + b.dx,
+                a.dr + b.dr,
+                a.dy + b.dy,
+                a.dxx + b.dxx,
+                a.dxr + b.dxr,
+                a.dxy + b.dxy,
+                a.drr + b.drr,
+                a.dry + b.dry,
+                a.dyy + b.dyy,
+            )
+
+        return add
+
+
+@overload(operator.mul)
+def _overload_jet_product(a, b):
+    """Specialize multiplication only when both operands are spatial jets."""
+    if _is_jet(a) and _is_jet(b):
+
+        def multiply(a, b):
+            """Apply the product rule to the value and all nine derivatives."""
+            return SpatialJet(
+                a.value * b.value,
+                a.dx * b.value + a.value * b.dx,
+                a.dr * b.value + a.value * b.dr,
+                a.dy * b.value + a.value * b.dy,
+                a.dxx * b.value + 2 * a.dx * b.dx + a.value * b.dxx,
+                a.dxr * b.value + a.dx * b.dr + a.dr * b.dx + a.value * b.dxr,
+                a.dxy * b.value + a.dx * b.dy + a.dy * b.dx + a.value * b.dxy,
+                a.drr * b.value + 2 * a.dr * b.dr + a.value * b.drr,
+                a.dry * b.value + a.dr * b.dy + a.dy * b.dr + a.value * b.dry,
+                a.dyy * b.value + 2 * a.dy * b.dy + a.value * b.dyy,
+            )
+
+        return multiply
 
 
 @njit(cache=True)
-def _metric_point(
-    point,
-    radius,
-    transverse,
-    height,
-    slope,
-    height_second,
-    height_third,
-    values,
-    derivatives,
-    radial_start,
-    zh,
-    Q2,
-    mu,
-    L,
-    out,
-    scratch,
-    output_point=-1,
-    geometry=None,
-    background_values=None,
-    background_derivatives=None,
-    complex_step=1e-30,
-):
-    destination = np.int64(point) if output_point < 0 else np.int64(output_point)
-    ny, nx = len(transverse), len(height)
-    ir = point // (nx * ny) + radial_start
-    ix, iy = (point // ny) % nx, point % ny
-    jets = scratch.jets[get_thread_id()]
-    jets.fill(0)
-    for field in range(8):
-        jet, derivative = jets[field], derivatives[field]
-        jet[0] = values[field, ir, ix, iy]
-        jet[2] = derivative[1, ir, ix, iy]
-        jet[3] = derivative[0, ir, ix, iy]
-        jet[4] = derivative[2, ir, ix, iy]
-        jet[10] = derivative[4, ir, ix, iy]
-        jet[15] = derivative[3, ir, ix, iy]
-        jet[20] = derivative[5, ir, ix, iy]
-        jet[11] = jet[14] = derivative[6, ir, ix, iy]
-        jet[12] = jet[18] = derivative[8, ir, ix, iy]
-        jet[16] = jet[19] = derivative[7, ir, ix, iy]
-        if background_values is not None:
-            # Keep real background and direction arrays separate until the point calculation
-            for component in range(21):
-                jet[component] *= 1j * complex_step
-            jet[0] += background_values[field, ir, ix, iy]
-            base = background_derivatives[field]
-            jet[2] += base[1, ir, ix, iy]
-            jet[3] += base[0, ir, ix, iy]
-            jet[4] += base[2, ir, ix, iy]
-            jet[10] += base[4, ir, ix, iy]
-            jet[15] += base[3, ir, ix, iy]
-            jet[20] += base[5, ir, ix, iy]
-            jet[11] += base[6, ir, ix, iy]
-            jet[14] += base[6, ir, ix, iy]
-            jet[12] += base[8, ir, ix, iy]
-            jet[18] += base[8, ir, ix, iy]
-            jet[16] += base[7, ir, ix, iy]
-            jet[19] += base[7, ir, ix, iy]
-
-    r, y, h, dh = jets[8], jets[9], jets[10], jets[11]
-    r[0], r[3] = radius[ir], 1
-    y[0], y[4] = transverse[iy], 1
-    h[0], h[2], h[10] = height[ix], slope[ix], height_second[ix]
-    dh[0], dh[2], dh[10] = slope[ix], height_second[ix], height_third[ix]
-    if geometry is not None:
-        for component in range(21):
-            h[component] = geometry[0, ir, ix, component]
-            dh[component] = geometry[1, ir, ix, component]
-    r2, s, fhat = jets[12], jets[13], jets[14]
-    Z, X, Y, time = jets[15], jets[16], jets[17], jets[18]
-    wall, radial_x, radial_y = jets[19], jets[20], jets[21]
-    conformal, potential = jets[22], jets[23]
-    a, b, c, d, e, f = jets[24], jets[25], jets[26], jets[27], jets[28], jets[29]
-
-    _multiply(r, r, r2)
-    _scale(r2, -1, s)
-    s[0] += 1
-    _multiply(s, s, a)
-    _multiply(a, s, b)
-    _scale(b, -Q2, fhat)
-    _add(fhat, a, fhat)
-    _add(fhat, s, fhat)
-    fhat[0] += 1
-    _exponential(jets[1], Z)
-    _exponential(jets[2], X)
-    _exponential(jets[3], Y)
-    _multiply(r2, jets[0], a)
-    _exponential(a, time)
-    _multiply(dh, y, a)
-    _add(a, jets[6], wall)
-    if geometry is not None and geometry.shape[0] > 3:
-        _add(wall, geometry[3, ir, ix], wall)
-    _multiply(r, jets[4], radial_x)
-    if geometry is None:
-        _multiply(r, jets[5], radial_y)
-    else:
-        _multiply(geometry[2, ir, ix], y, a)
-        if geometry.shape[0] > 3:
-            _add(a, geometry[4, ir, ix], a)
-        _add(jets[5], a, a)
-        _multiply(r, a, radial_y)
-    _multiply(s, s, a)
-    _reciprocal(a, b)
-    _scale(b, (L / zh) ** 2, conformal)
-    _exponential(jets[7], a)
-    _multiply(r2, a, b)
-    _scale(b, mu, potential)
-
-    g, dg, ddg = out.metric[destination], out.first[destination], out.second[destination]
-    g.fill(0)
-    dg.fill(0)
-    ddg.fill(0)
-    _multiply(r2, fhat, a)
-    _multiply(a, Z, b)
-    _multiply(b, time, c)
-    _multiply(c, conformal, d)
-    _store(d, -1, g, dg, ddg, 0, 0)
-
-    _multiply(wall, wall, a)
-    _multiply(Y, a, b)
-    _add(X, b, c)
-    _multiply(conformal, c, d)
-    _store(d, 1, g, dg, ddg, 1, 1)
-
-    _reciprocal(fhat, a)
-    _multiply(Z, a, b)
-    _scale(b, 4 * zh**2, c)
-    _multiply(radial_x, radial_x, d)
-    _multiply(X, d, e)
-    _add(c, e, c)
-    _multiply(radial_y, radial_y, d)
-    _multiply(Y, d, e)
-    _add(c, e, c)
-    _multiply(conformal, c, f)
-    _store(f, 1, g, dg, ddg, 2, 2)
-
-    _multiply(h, h, a)
-    _multiply(Y, a, b)
-    _multiply(conformal, b, c)
-    _store(c, 1, g, dg, ddg, 3, 3)
-
-    _multiply(X, radial_x, a)
-    _multiply(Y, wall, b)
-    _multiply(b, radial_y, c)
-    _add(a, c, d)
-    _multiply(conformal, d, e)
-    _store(e, 1, g, dg, ddg, 1, 2)
-
-    _multiply(Y, h, a)
-    _multiply(a, wall, b)
-    _multiply(conformal, b, c)
-    _store(c, 1, g, dg, ddg, 1, 3)
-    _multiply(a, radial_y, b)
-    _multiply(conformal, b, c)
-    _store(c, 1, g, dg, ddg, 2, 3)
-
-    Afirst, Asecond = out.potential_first[destination], out.potential_second[destination]
-    Afirst.fill(0)
-    Asecond.fill(0)
-    for k in range(4):
-        Afirst[k, 0] = potential[1 + k]
-        for j in range(4):
-            Asecond[k, j, 0] = potential[5 + 4 * k + j]
-    # The triangular spatial frame drops both shears from the determinant
-    out.volume[destination] = (
-        2 * zh * r[0] * conformal[0] ** 2 * Z[0] * h[0] * np.sqrt(X[0] * Y[0] * time[0])
+def jet_exp(field):
+    """Apply the exponential chain rule to the spatial gradient and Hessian."""
+    exponential = np.exp(field.value)
+    return SpatialJet(
+        exponential,
+        exponential * field.dx,
+        exponential * field.dr,
+        exponential * field.dy,
+        exponential * (field.dxx + field.dx * field.dx),
+        exponential * (field.dxr + field.dx * field.dr),
+        exponential * (field.dxy + field.dx * field.dy),
+        exponential * (field.drr + field.dr * field.dr),
+        exponential * (field.dry + field.dr * field.dy),
+        exponential * (field.dyy + field.dy * field.dy),
     )
 
 
 @njit(cache=True)
-def _multiply(a, b, out):
-    # Write products separately so second derivatives can still use the original first derivatives
-    out[0] = a[0] * b[0]
-    for k in range(4):
-        out[1 + k] = a[1 + k] * b[0] + a[0] * b[1 + k]
-        for j in range(4):
-            index = 5 + 4 * k + j
-            out[index] = (
-                a[index] * b[0] + a[1 + k] * b[1 + j] + a[1 + j] * b[1 + k] + a[0] * b[index]
-            )
+def radial_jet(value, dr, drr):
+    """Embed a purely radial function in the spatial jet basis."""
+    return SpatialJet(value, 0.0, dr, 0.0, 0.0, 0.0, 0.0, drr, 0.0, 0.0)
+
+
+# The first row and column are unused since all time derivatives vanish
+HESSIAN = ((0, 0, 0, 0), (0, 4, 5, 6), (0, 5, 7, 8), (0, 6, 8, 9))
 
 
 @njit(cache=True)
-def _add(a, b, out):
-    for k in range(21):
-        out[k] = a[k] + b[k]
+def evaluate_static_metric(
+    fields, map_gradient, planar_factors, r, mu, metric, metric_gradient, metric_hessian
+):
+    """Expand X(dx+rU dr)² + Y(dY+B dx+rF dr)² and the diagonal RN terms.
 
+    :param fields: Scalar jets in checkpoint order.
+    :param map_gradient: Components of dY in (t, x, r, y) order.
+    :param planar_factors: RN metric factors and their first two radial derivatives.
+    :param r: Physical radial coordinate.
+    :param mu: Chemical potential.
+    :param metric: Output for the covariant metric.
+    :param metric_gradient: Output with the spacetime derivative index first.
+    :param metric_hessian: Output with two leading spatial derivative indices.
+    :returns: The electric potential jet and the invariant volume density.
+    """
+    theta, log_Z, log_X, log_Y, U, F, B, log_V = fields
+    Z, X, Y = jet_exp(log_Z), jet_exp(log_X), jet_exp(log_Y)
+    rho = radial_jet(r * r, 2 * r, 2.0)
+    radius = radial_jet(r, 1.0, 0.0)
+    planar_tt, conformal, planar_rr = (
+        radial_jet(planar_factors[0, 0], planar_factors[0, 1], planar_factors[0, 2]),
+        radial_jet(planar_factors[1, 0], planar_factors[1, 1], planar_factors[1, 2]),
+        radial_jet(planar_factors[2, 0], planar_factors[2, 1], planar_factors[2, 2]),
+    )
+    time_factor = jet_exp(rho * theta)
+    x_shift_r, y_shift_x, y_shift_r, width_scale = (
+        radius * U,
+        map_gradient[1] + B,
+        map_gradient[2] + radius * F,
+        map_gradient[3],
+    )
 
-@njit(cache=True)
-def _scale(a, factor, out):
-    for k in range(21):
-        out[k] = factor * a[k]
+    metric_tt = planar_tt * Z * time_factor
+    metric_xx = conformal * (X + Y * y_shift_x * y_shift_x)
+    metric_rr = planar_rr * Z + conformal * (X * x_shift_r * x_shift_r + Y * y_shift_r * y_shift_r)
+    metric_yy = conformal * Y * width_scale * width_scale
+    metric_xr = conformal * (X * x_shift_r + Y * y_shift_x * y_shift_r)
+    metric_xy = conformal * Y * width_scale * y_shift_x
+    metric_ry = conformal * Y * width_scale * y_shift_r
 
+    metric.fill(0)
+    metric_gradient.fill(0)
+    metric_hessian.fill(0)
+    for a, b, component in (
+        (0, 0, metric_tt),
+        (1, 1, metric_xx),
+        (2, 2, metric_rr),
+        (3, 3, metric_yy),
+        (1, 2, metric_xr),
+        (1, 3, metric_xy),
+        (2, 3, metric_ry),
+    ):
+        metric[a, b] = metric[b, a] = component.value
+        for i in range(1, 4):
+            metric_gradient[i, a, b] = metric_gradient[i, b, a] = component[i]
+            for j in range(i, 4):
+                entry = component[HESSIAN[i][j]]
+                metric_hessian[i - 1, j - 1, a, b] = metric_hessian[j - 1, i - 1, a, b] = entry
+                metric_hessian[i - 1, j - 1, b, a] = metric_hessian[j - 1, i - 1, b, a] = entry
 
-@njit(cache=True)
-def _exponential(a, out):
-    value = np.exp(a[0])
-    out[0] = value
-    for k in range(4):
-        out[1 + k] = value * a[1 + k]
-        for j in range(4):
-            index = 5 + 4 * k + j
-            out[index] = value * (a[index] + a[1 + k] * a[1 + j])
-
-
-@njit(cache=True)
-def _reciprocal(a, out):
-    value = 1 / a[0]
-    squared = value * value
-    twice_cubed = 2 * squared * value
-    out[0] = value
-    for k in range(4):
-        out[1 + k] = -squared * a[1 + k]
-        for j in range(4):
-            index = 5 + 4 * k + j
-            out[index] = twice_cubed * a[1 + k] * a[1 + j] - squared * a[index]
-
-
-@njit(cache=True)
-def _store(jet, factor, metric, first, second, a, b):
-    metric[a, b] = metric[b, a] = factor * jet[0]
-    for k in range(4):
-        first[k, a, b] = first[k, b, a] = factor * jet[1 + k]
-    for k in range(1, 4):
-        for j in range(1, 4):
-            second[k - 1, j - 1, a, b] = second[k - 1, j - 1, b, a] = factor * jet[5 + 4 * k + j]
+    # Both shears drop out of the triangular frame determinant
+    volume = (
+        np.sqrt(-planar_tt.value * planar_rr.value * X.value * Y.value * time_factor.value)
+        * conformal.value
+        * Z.value
+        * width_scale.value
+    )
+    return radial_jet(mu * r * r, 2 * mu * r, 2 * mu) * jet_exp(log_V), volume

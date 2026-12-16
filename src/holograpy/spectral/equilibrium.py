@@ -10,11 +10,12 @@ from typing import NamedTuple
 
 import numpy as np
 
-from ._bulk import DisplacementBulk
-from .batched_bulk import BatchedDisplacementBulk
+from . import layout
+from ._bulk import BulkOperator
 from .linalg import operator, right_gmres
 from .parameters import Parameters
 from .preconditioning import RNPreconditioner
+from .reference import RNReference
 from .wall_axion import freeze_walls, subtract_junction
 
 
@@ -25,8 +26,8 @@ class Fields(NamedTuple):
 
     @classmethod
     def zeros(cls, grid):
-        """Start with all eight corrections to the reference brane set to zero."""
-        return cls(np.zeros((8, len(grid.r), len(grid.x), len(grid.y))))
+        """Allocate zero modal corrections to the reference brane."""
+        return cls(np.zeros((layout.FIELD_COUNT, len(grid.r), len(grid.x), len(grid.y))))
 
 
 class EquilibriumResult(NamedTuple):
@@ -40,86 +41,118 @@ class EquilibriumResult(NamedTuple):
 class ChannelProblem:
     """Assemble the real residual and its split complex-step Jacobian products."""
 
-    def __init__(self, grid, parameters=None, *, linearization=True, batched_jets=False):
+    def __init__(self, grid, parameters=None):
+        """Prepare the collocation operator and interface scalings.
+
+        :param grid: Modal equilibrium grid.
+        :param parameters: Physical sources and couplings, defaulting to a neutral brane.
+        """
         self.grid = grid
         self.parameters = replace(parameters or Parameters(mu=0))
-        if batched_jets:
-            self.bulk_operator = BatchedDisplacementBulk(grid, self.parameters)
-        else:
-            self.bulk_operator = DisplacementBulk(
-                grid, self.parameters, linearization=linearization
-            )
-        self.reference = self.bulk_operator.reference
-        self.bulk_shape = (8, len(grid.r), len(grid.x), len(grid.y))
+        self.reference = RNReference.from_parameters(self.parameters)
+        self.bulk_operator = BulkOperator(self)
+        self.bulk_shape = (layout.FIELD_COUNT, len(grid.r), len(grid.x), len(grid.y))
         self.size = int(np.prod(self.bulk_shape))
-        self.current = np.empty(self.bulk_shape) if linearization else None
-        self.complex_rows = np.empty(self.bulk_shape, complex) if linearization else None
-        self.interface_scale = np.ones((8, 1, 1))
-        self.interface_scale[4:6] /= self.reference.zh
+        self.newton_iterate = None
+        self.wall_linearizations = None
+        self.interface_scale = np.ones((layout.FIELD_COUNT, 1, 1))
+        self.interface_scale[layout.RADIAL_SHIFTS, ...] /= self.reference.zh
 
-    def _match(self, coefficients, rows):
-        """At patch crossings the radial conditions replace the transverse jumps."""
-        g = self.grid
-        V, W, R, _, Y, _, _ = g.real_matrices
-        for j, k in g.transverse_interfaces:
-            for target, matrix in ((j, W), (k, Y)):
-                jump = coefficients @ (matrix[j] - matrix[k])
-                rows[:, :-1, :, target] = self.interface_scale * (V[:-1] @ jump)
-        columns = coefficients.reshape(8, len(g.r), -1)
-        for j, k in g.radial_interfaces:
-            for target, matrix in ((j, V), (k, R)):
-                jump = (matrix[j] - matrix[k]) @ columns
-                face = jump.reshape(8, len(g.x), len(g.y)) @ W.T
+    def _match_patch_interfaces(self, coefficients, rows):
+        """At patch crossings the radial conditions replace the transverse jumps.
+
+        :param coefficients: Modal fields in checkpoint order.
+        :param rows: Equation array whose duplicate trace rows are replaced in place.
+        """
+        grid = self.grid
+        radial_values, radial_derivative = grid.radial.V, grid.D_r
+        transverse_values, transverse_derivative = grid.transverse.V, grid.transverse.D
+        for left, right in grid.transverse.interfaces:
+            for target, matrix in ((left, transverse_values), (right, transverse_derivative)):
+                jump = coefficients @ (matrix[left] - matrix[right])
+                rows[:, :-1, :, target] = self.interface_scale * (radial_values[:-1] @ jump)
+        columns = coefficients.reshape(layout.FIELD_COUNT, len(grid.r), -1)
+        for left, right in grid.radial.interfaces:
+            for target, matrix in ((left, radial_values), (right, radial_derivative)):
+                jump = (matrix[left] - matrix[right]) @ columns
+                face = (
+                    jump.reshape(layout.FIELD_COUNT, len(grid.x), len(grid.y)) @ transverse_values.T
+                )
                 rows[:, target] = self.interface_scale * face
 
-    def residual_into(self, values, out):
-        """Write the bulk, patch-matching and boundary equations into out."""
+    def _assemble_equations(self, values, out, *, linearized):
+        """Assemble bulk, interface, wall and source conditions.
+
+        :param values: Modal coefficients or a Newton direction.
+        :param out: Destination for all residual rows.
+        :param linearized: Evaluate the Jacobian at the stored iterate.
+        :returns: The supplied output with all equation rows filled.
+        """
         coefficients = values.reshape(self.bulk_shape)
         rows = out.reshape(self.bulk_shape)
-        self.bulk_operator.residual_into(coefficients, rows)
-        self._match(coefficients, rows)
+        self.bulk_operator.apply(coefficients, rows, self.newton_iterate if linearized else None)
+        self._match_patch_interfaces(coefficients, rows)
         if self.parameters.kw:
-            subtract_junction(self, Fields(coefficients), rows)
+            frozen = self.wall_linearizations if linearized else None
+            subtract_junction(self, Fields(coefficients), rows, frozen=frozen)
         if self.parameters.mu == 0:
-            np.copyto(rows[7], coefficients[7])
+            np.copyto(rows[layout.LOG_V], coefficients[layout.LOG_V])
         return out
 
+    def residual_into(self, values, out):
+        """Write the nonlinear collocation residual into the supplied output and return it."""
+        return self._assemble_equations(values, out, linearized=False)
+
     def residual(self, fields):
+        """Return the assembled equilibrium residual as a new flat vector."""
         return self.residual_into(fields.bulk, np.empty(self.size))
 
     def set_linearization(self, values):
-        """Freeze the background for the next Jacobian products."""
-        np.copyto(self.current, values.reshape(self.bulk_shape))
-        self.bulk_operator.freeze_linearization(self.current)
+        """Borrow the current iterate until GMRES finishes, before the line search updates it.
+
+        :param values: Modal coefficients retained by reference during the linear solve.
+        """
+        self.newton_iterate = values.reshape(self.bulk_shape)
         if self.parameters.kw:
-            self.walls = freeze_walls(self, Fields(self.current))
+            self.wall_linearizations = freeze_walls(self, Fields(self.newton_iterate))
 
     def jvp_into(self, direction, out):
-        """Add the imaginary perturbation only after differentiating the real fields."""
-        direction = direction.reshape(self.bulk_shape)
-        self.bulk_operator.linearized_residual_into(direction, self.complex_rows)
-        np.multiply(self.complex_rows.reshape(-1).imag, 1e30, out=out)
-        rows = out.reshape(self.bulk_shape)
-        self._match(direction, rows)
-        if self.parameters.kw:
-            subtract_junction(self, Fields(direction), rows, frozen=self.walls)
-        if self.parameters.mu == 0:
-            np.copyto(rows[7], direction[7])
-        return out
+        """Differentiate the real fields before adding the imaginary perturbation.
+
+        :param direction: Perturbation in modal coefficient space.
+        :param out: Destination for the linearized equations.
+        :returns: The output array containing the Jacobian product.
+        :raises ValueError: If the linearization point has not been set.
+        """
+        if self.newton_iterate is None:
+            raise ValueError("Set the Newton iterate before applying its Jacobian")
+        return self._assemble_equations(direction, out, linearized=True)
 
 
 def solve_equilibrium(
     problem, fields, *, tolerance, max_steps, restart, cycles, callback, recycled=False
 ):
-    """Backtrack on the L2 residual and stop on the largest assembled defect."""
+    """Backtrack on the Euclidean residual norm and stop on the largest assembled defect.
+
+    :param problem: Newton problem including the equilibrium operator.
+    :param fields: Initial modal coefficients, updated in place.
+    :param tolerance: Stopping threshold on the maximum absolute defect.
+    :param max_steps: Maximum number of Newton corrections.
+    :param restart: Krylov directions per restart.
+    :param cycles: Maximum Krylov cycles per Newton correction.
+    :param callback: Optional function receiving step index, new maximum defect, Krylov count,
+        damping and live fields after an accepted step.
+    :param recycled: Carry Krylov directions between steps and allow inexact corrections.
+    :returns: Last iterate, convergence flag, termination reason, maximum defect and step history.
+    """
     inverse = None
-    outer = [] if recycled else None
+    recycled_directions = [] if recycled else None
     jacobian = operator(problem.size, problem.jvp_into)
     vector = fields.bulk.reshape(-1)
     residual = problem.residual(fields)
     trial = np.empty_like(vector)
     history = []
-    merits = []
+    merit_history = []
     maximum = np.max(np.abs(residual))
     merit = np.linalg.norm(residual)
     while True:
@@ -130,7 +163,7 @@ def solve_equilibrium(
         if maximum <= tolerance:
             reason = "assembled tolerance"
             break
-        if len(merits) >= 4 and merit > (1 - 1e-4) * merits[-4]:
+        if len(merit_history) >= 4 and merit > (1 - 1e-4) * merit_history[-4]:
             reason = "Newton merit stagnated across three accepted steps"
             break
         if iteration >= max_steps:
@@ -149,7 +182,7 @@ def solve_equilibrium(
             cycles=cycles,
             rtol=min(1e-2, max(1e-8, 0.1 * sqrt(maximum))),
             atol=0.01 * tolerance,
-            outer=outer,
+            outer=recycled_directions,
         )
         correction, iterations, linear_norm, _ = linear
         history.append([iteration, maximum, iterations, linear_norm, 0.0])
@@ -183,7 +216,7 @@ def solve_equilibrium(
         if callback is not None:
             callback(iteration, maximum, iterations, damping, fields)
         if recycled:
-            merits.append(merit)
+            merit_history.append(merit)
 
     return EquilibriumResult(
         fields, maximum <= tolerance, reason, maximum, np.asarray(history).reshape(-1, 5)

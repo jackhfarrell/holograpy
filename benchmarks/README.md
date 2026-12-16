@@ -1,5 +1,8 @@
 # Numerical backend comparison
 
+For the subsequent comparison against `release/v0.2.0`, including the
+wall-slice continuation, see [Geometry, equilibrium and transport](physics/README.md).
+
 The [baseline](before) uses `36f4af6`, and the [replacement](after) uses
 `91bc93c`. All twelve cases passed on both versions. Across `src/`, the
 change removes 1,628 lines and adds 446, for a net reduction of 1,182 lines.

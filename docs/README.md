@@ -1,6 +1,6 @@
 # holograpy documentation
 
-These notes pick up from the [quick start](quick-start.md), which solves a neutral channel and saves it to `ripple.npz`. The [API reference](api.md) lists every argument and output.
+These notes pick up from the [quick start](quick-start.md), which solves a neutral channel and saves it to `ripple.npz`. The [API reference](api.md) lists every argument and output, while the [numerical methods](numerics.md) follow the equations from the metric ansatz through the transport calculations.
 
 ## Channels and walls
 

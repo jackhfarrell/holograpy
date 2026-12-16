@@ -146,6 +146,19 @@ def test_neutral_ripple():
     flow = hp.neutral_current(background, transverse_intervals=48, atol=1e-8)
     assert flow.converged
     np.testing.assert_allclose(flow.section_current[-1], 2.49999816, rtol=1e-8)
+    np.testing.assert_allclose(
+        flow.stream[0], flow.horizon_stream, atol=flow.bulk_residual_tolerance
+    )
+    np.testing.assert_allclose(
+        flow.stream[..., -1] - flow.stream[..., 0], flow.section_current, rtol=1e-12
+    )
+    reverse = hp.neutral_current(background, drive=-1, transverse_intervals=48, atol=1e-8)
+    assert reverse.converged
+    np.testing.assert_allclose(reverse.cartesian_current, -flow.cartesian_current, atol=1e-12)
+    unresolved = hp.neutral_current(background, maxiter=0)
+    assert not unresolved.converged
+    assert unresolved.horizon_info != 0
+    assert unresolved.horizon_residual_norm > unresolved.horizon_residual_tolerance
     with pytest.raises(ValueError, match="neutral_current"):
         hp.driven_current(background)
     with pytest.raises(ValueError, match="neutral_current"):
@@ -238,3 +251,28 @@ def test_neutral_planar_response_matches_master_field():
     assert response["residual_max"] < 1e-10
     coarse, fine = response["enriched_audit"]
     assert fine["einstein_max"] < 1e-3 * coarse["einstein_max"]
+
+
+def test_editable_seed_loses_acceptance(tmp_path, charged_background):
+    background = charged_background.require_accepted()
+    path = tmp_path / "background.npz"
+    background.save(path)
+    for solution in (background, hp.load_background(path)):
+        with pytest.raises(ValueError, match="read-only"):
+            solution.fields.bulk[2, 1, 0, 0] += 0.05
+        seed = solution.editable_copy()
+        seed.fields.bulk[2, 1, 0, 0] += 0.05
+        assert seed.history.shape == (0, 5) and not seed.diagnostics
+        assert not seed.audit()["accepted_background"]
+        assert not seed.accepted and seed.converged is None
+        with pytest.raises(ValueError, match="checks"):
+            hp.horizon_transport(seed)
+        assert solution.accepted and solution.fields.bulk[2, 1, 0, 0] == 0
+
+    seed.save(path)
+    assert not hp.load_background(path).accepted
+    seed.fields.bulk.fill(0)
+    channel = hp.Channel.mirrored(2 * pi, hp.Wall(1.25))
+    mesh = hp.Mesh((5, 5), (0, 0.85, 1), (5, 5), (-1, 0, 1), 5)
+    continued = hp.solve_background(channel, T=0.5, mu=0.2, mesh=mesh, seed=seed)
+    assert continued.accepted and not seed.accepted

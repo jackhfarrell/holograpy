@@ -14,13 +14,20 @@ class LinearResult(NamedTuple):
 
     @property
     def converged(self):
+        """Check that the measured residual norm is finite and within tolerance."""
         return np.isfinite(self.residual_norm) and self.residual_norm <= self.tolerance
 
 
 def operator(size, apply_into):
-    """Give SciPy an independent vector even when the physics reuses work arrays."""
+    """Give SciPy an independent vector even when the physics reuses work arrays.
+
+    :param size: Number of scalar unknowns.
+    :param apply_into: Function filling its second argument with the operator product.
+    :returns: Square SciPy linear operator.
+    """
 
     def apply(x):
+        """Evaluate one matrix-free product."""
         out = np.empty(size)
         apply_into(x, out)
         return out
@@ -28,47 +35,60 @@ def operator(size, apply_into):
     return LinearOperator((size, size), matvec=apply, dtype=float)
 
 
-def right_gmres(A, rhs, M, *, restart, cycles, rtol, atol, outer=None):
-    """Minimize the residual of A x = rhs by solving for x = M w."""
+def right_gmres(matrix_operator, rhs, preconditioner, *, restart, cycles, rtol, atol, outer=None):
+    """Minimize the residual of A x = rhs by solving for x = M w.
+
+    :param matrix_operator: Linear map in the original variables.
+    :param rhs: Right-hand side of the linear system.
+    :param preconditioner: Approximate inverse applied on the right.
+    :param restart: Maximum Krylov dimension per cycle.
+    :param cycles: Maximum number of cycles.
+    :param rtol: Relative residual tolerance.
+    :param atol: Absolute residual tolerance.
+    :param outer: Optional mutable list of LGMRES directions retained across solves.
+    :returns: Solution, iteration count, true residual norm and stopping tolerance.
+    """
     norm = np.linalg.norm(rhs)
     tolerance = max(atol, rtol * norm)
     iterations = 0
     if norm <= tolerance or min(cycles, restart) <= 0:
         return LinearResult(np.zeros_like(rhs), 0, norm, tolerance)
-    composed = A @ M
+    composed = matrix_operator @ preconditioner
 
-    def count(_):
+    def count_iteration(_):
+        """Count one inner GMRES iteration from the SciPy residual callback."""
         nonlocal iterations
         iterations += 1
 
     if outer is None:
-        w, _ = gmres(
+        preconditioned_solution, _ = gmres(
             composed,
             rhs,
             rtol=rtol,
             atol=atol,
             restart=restart,
             maxiter=cycles,
-            callback=count,
+            callback=count_iteration,
             callback_type="pr_norm",
         )
-        x = M @ w
-        norm = np.linalg.norm(rhs - A @ x)
+        solution = preconditioner @ preconditioned_solution
+        norm = np.linalg.norm(rhs - matrix_operator @ solution)
     else:
         # LGMRES calls back once per cycle, so count the nonzero Arnoldi products
         # directly and include the recycled directions in the restart budget
-        def product(v):
+        def counted_product(v):
+            """Count nonzero operator products for the recycled solve."""
             if not v.any():
                 return np.zeros_like(v)
-            count(v)
+            count_iteration(v)
             return composed @ v
 
-        matrix = LinearOperator(A.shape, matvec=product, dtype=float)
-        x = np.zeros_like(rhs)
+        matrix = LinearOperator(matrix_operator.shape, matvec=counted_product, dtype=float)
+        solution = np.zeros_like(rhs)
         residual = rhs
         for _ in range(cycles):
             # Only directions survive a change of Jacobian
-            dw, _ = lgmres(
+            correction, _ = lgmres(
                 matrix,
                 residual,
                 rtol=0,
@@ -80,36 +100,54 @@ def right_gmres(A, rhs, M, *, restart, cycles, rtol, atol, outer=None):
                 store_outer_Av=False,
                 prepend_outer_v=True,
             )
-            x += M @ dw
-            residual = rhs - A @ x
+            solution += preconditioner @ correction
+            residual = rhs - matrix_operator @ solution
             norm = np.linalg.norm(residual)
             if norm <= tolerance or not np.isfinite(norm):
                 break
-    return LinearResult(x, iterations, norm, tolerance)
+    return LinearResult(solution, iterations, norm, tolerance)
 
 
-def conjugate_gradient(A, rhs, M, *, rtol, atol, maxiter):
-    """Check the weak equations independently of the recursive CG residual."""
+def conjugate_gradient(matrix_operator, rhs, preconditioner, *, rtol, atol, maxiter):
+    """Check the weak equations independently of the recursive CG residual.
+
+    :param matrix_operator: Symmetric positive definite operator.
+    :param rhs: Right-hand side in the weak basis.
+    :param preconditioner: Approximate inverse for conjugate gradients.
+    :param rtol: Relative residual tolerance.
+    :param atol: Absolute residual tolerance.
+    :param maxiter: Maximum conjugate-gradient iterations.
+    :returns: Solution, iteration count, true residual norm and stopping tolerance.
+    """
     tolerance = max(atol, rtol * np.linalg.norm(rhs))
     iterations = 0
 
-    def count(_):
+    def count_iteration(_):
+        """Count one completed conjugate-gradient iteration."""
         nonlocal iterations
         iterations += 1
 
-    x, info = cg(A, rhs, M=M, rtol=rtol, atol=atol, maxiter=maxiter, callback=count)
-    residual = rhs - A @ x
+    solution, info = cg(
+        matrix_operator,
+        rhs,
+        M=preconditioner,
+        rtol=rtol,
+        atol=atol,
+        maxiter=maxiter,
+        callback=count_iteration,
+    )
+    residual = rhs - matrix_operator @ solution
     if info == 0 and np.linalg.norm(residual) > tolerance and iterations < maxiter:
         # At high order, differentiating the sum can bury the small correction in roundoff
-        dx, _ = cg(
-            A,
+        correction, _ = cg(
+            matrix_operator,
             residual,
-            M=M,
+            M=preconditioner,
             rtol=0,
             atol=tolerance / 10,
             maxiter=maxiter - iterations,
-            callback=count,
+            callback=count_iteration,
         )
-        residual -= A @ dx
-        x += dx
-    return LinearResult(x, iterations, np.linalg.norm(residual), tolerance)
+        residual -= matrix_operator @ correction
+        solution += correction
+    return LinearResult(solution, iterations, np.linalg.norm(residual), tolerance)

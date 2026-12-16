@@ -15,7 +15,7 @@ from skimage.measure import marching_cubes
 
 import holograpy as hp
 from holograpy.spectral._maxwell import _transport_geometry
-from holograpy.spectral.warped import height_jets
+from holograpy.spectral.warped import wall_profile_jets
 
 
 def solve_narrow_channel():
@@ -35,15 +35,17 @@ def sample_metric(background):
     background.require_accepted()
     source = background.grid
     grid, fields = _transport_geometry(background.problem, background.fields, 48, 114, 101)
-    rho = grid.r[:, None, None]
+    rho = grid.rho[:, None, None]
 
     # The common blackening and conformal factors cancel, so the ratio extends to both ends
     theta, log_metric_factor = fields[:2]
     deviation = 100 * np.expm1(log_metric_factor + rho * theta)
     if source.warp_roughness:
-        geometry = height_jets(source, background.problem.reference.zh, np.sqrt(grid.r), grid.x)
+        geometry = wall_profile_jets(
+            source, background.problem.reference.zh, np.sqrt(grid.rho), grid.x
+        )
         width = geometry[0, :, :, 0]
-        center = geometry[5, :, :, 0] if len(geometry) > 3 else np.zeros_like(width)
+        center = geometry[3, :, :, 0]
     else:
         width, center = grid.h, grid.center
     y = (center[..., None] + width[..., None] * grid.y) / grid.width

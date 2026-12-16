@@ -42,10 +42,18 @@ def driven_current(
     maxiter=2000,
     inverse_slip=0,
 ) -> ChargedHorizonResult:
-    """Apply a longitudinal electric field to a charged channel at zero thermal drive.
+    """Apply a longitudinal electric field at zero thermal drive.
 
-    The current and heat_current arrays give the two components of each flux
-    density in mapped coordinates. A zero value of info indicates convergence.
+    :param background: Accepted charged equilibrium.
+    :param drive: Mean applied longitudinal electric field.
+    :param longitudinal_points: Odd number of longitudinal grid points.
+    :param transverse_intervals: Number of intervals across the full channel.
+    :param rtol: Relative residual tolerance.
+    :param atol: Absolute residual tolerance.
+    :param maxiter: Maximum conjugate-gradient iterations.
+    :param inverse_slip: Nonnegative inverse slip length, zero for a free wall without a scalar.
+    :returns: Driven horizon currents, velocity, potential, streams and convergence diagnostics.
+    :raises ValueError: If the background is unverified or the drive has no finite response.
     """
     background.require_accepted()
     return solve_charged_horizon(
@@ -76,12 +84,24 @@ def charged_current(
     restart=80,
     maxiter=12,
 ) -> ChargedBoundaryResult:
-    """Recover local DC currents at finite density and zero thermal drive.
+    """Recover electric and heat currents at finite density and zero thermal drive.
 
-    The bulk solve propagates the coupled electric and heat streams from the regular horizon
-    to the AdS boundary, where both Cartesian arrays contain the two physical components.
-    The section currents integrate across the channel at each radius and longitudinal
-    position.
+    The two streams inherit their wall jumps from the horizon solution, while their
+    local profiles change between the horizon and the boundary. Check the profiles
+    under grid refinement, since the convergence flag tests only the discrete equations.
+
+    :param background: Accepted equilibrium on the channel.
+    :param drive: Mean longitudinal electric field over one period.
+    :param longitudinal_points: Odd number of periodic grid points.
+    :param transverse_intervals: Number of Lobatto intervals across the full channel.
+    :param radial_intervals: Number of Lobatto intervals in the squared radius.
+    :param rtol: Relative tolerance for the linear solves.
+    :param atol: Absolute tolerance for the linear solves.
+    :param restart: Maximum number of directions per bulk GMRES cycle.
+    :param maxiter: Maximum number of bulk GMRES cycles per solve.
+    :returns: Electric and heat profiles in mapped and Cartesian coordinates,
+        section fluxes at each (rho, x) and the coupled residual checks.
+    :raises ValueError: If the background is unverified or neutral.
     """
     background.require_accepted()
     if background.parameters.mu == 0:
@@ -112,11 +132,24 @@ def neutral_current(
     restart=160,
     maxiter=12,
 ) -> BoundaryCurrentResult:
-    """Apply a longitudinal electric field at neutrality and recover the boundary current.
+    """Apply a longitudinal electric field at neutrality.
 
-    The cartesian_current array gives both boundary components in physical coordinates,
-    while section_current integrates the longitudinal current across the width at each
-    radial and longitudinal point. The converged flag includes the horizon and bulk checks.
+    The horizon solution fixes the stream jump, while the boundary profile follows
+    from the spatial derivatives of the bulk stream. The convergence flag includes
+    checks of the electric field, wall leakage and current conservation.
+
+    :param background: Accepted equilibrium on the channel.
+    :param drive: Mean longitudinal electric field over one period.
+    :param longitudinal_points: Odd number of periodic grid points.
+    :param transverse_intervals: Number of Lobatto intervals across the full channel.
+    :param radial_intervals: Number of Lobatto intervals in the squared radius.
+    :param rtol: Relative tolerance for the linear solves.
+    :param atol: Absolute tolerance for the linear solves.
+    :param restart: Maximum number of directions per GMRES cycle.
+    :param maxiter: Maximum number of GMRES cycles per solve.
+    :returns: Mapped and Cartesian boundary currents, the section current at
+        each (rho, x) and the horizon, bulk and conservation checks.
+    :raises ValueError: If the background is unverified or charged.
     """
     background.require_accepted()
     return solve_neutral_boundary_current(
@@ -134,46 +167,68 @@ def neutral_current(
 
 
 def horizon_transport(background, *, nx=33, ny=90, rtol=1e-12):
-    """Fix the velocity and electric stream jumps to (1, 0) and (0, 1), respectively.
+    """Solve separately for unit velocity flux and unit electric flux.
 
-    A velocity stream jump of one carries heat flux 2πT/kappa2.
+    A unit velocity flux carries heat flux 2πT/kappa2.
+
+    :param background: Accepted equilibrium.
+    :param nx: Odd number of longitudinal basis points.
+    :param ny: Number of transverse basis intervals.
+    :param rtol: Relative tolerance for the two conjugate-gradient solves.
+    :returns: Horizon problem and longitudinal profiles for both prescribed fluxes.
+    :raises ValueError: If the background is unverified.
+    :raises RuntimeError: If either conjugate-gradient solve fails to converge.
     """
     background.require_accepted()
-    s = HorizonStokes(
+    stokes = HorizonStokes(
         background.problem,
         background.fields,
         longitudinal_points=nx,
         transverse_intervals=ny,
         fixed_heat_flux=True,
     )
-    ni, n = s.interior_size, 2 * s.interior_size
-    pre = _StokesPreconditioner(s)
+    interior_size, system_size = stokes.interior_size, 2 * stokes.interior_size
+    preconditioner = _StokesPreconditioner(stokes)
 
     # The stream jumps fix both fluxes, so only the interior coefficients vary
-    def full(u, jump):
-        return np.r_[u[:ni], jump, u[ni:]]
+    def insert_jump(values, jump):
+        """Insert the velocity jump between the two sets of interior coefficients."""
+        return np.r_[values[:interior_size], jump, values[interior_size:]]
 
-    def drop(v):
-        return np.r_[v[:ni], v[ni + 1 :]]
+    def remove_jump(values):
+        """Restrict a full variation to the interior equations at fixed jump."""
+        return np.r_[values[:interior_size], values[interior_size + 1 :]]
 
-    def precondition(u):
-        out = np.empty(s.size)
-        pre.apply_into(full(u, 0.0), out)
-        return drop(out)
+    def precondition(values):
+        """Apply the Stokes inverse with zero variation of the prescribed jump."""
+        preconditioned = np.empty(stokes.size)
+        preconditioner.apply_into(insert_jump(values, 0.0), preconditioned)
+        return remove_jump(preconditioned)
 
-    A = LinearOperator((n, n), matvec=lambda u: drop(s.apply(full(u, 0.0))), dtype=float)
-    M = LinearOperator((n, n), matvec=precondition, dtype=float)
-    source = -s.variations(np.zeros(s.shape), np.broadcast_to(s.linear, s.shape)).copy()
-    out = []
-    for qv, qc in ((1.0, 0.0), (0.0, 1.0)):
-        rhs = -drop(s.apply(full(np.zeros(n), qv)).copy()) + qc * drop(source)
-        solved = conjugate_gradient(A, rhs, M, rtol=rtol, atol=0, maxiter=4000)
+    stokes_operator = LinearOperator(
+        (system_size, system_size),
+        matvec=lambda values: remove_jump(stokes.apply(insert_jump(values, 0.0))),
+        dtype=float,
+    )
+    inverse = LinearOperator((system_size, system_size), matvec=precondition, dtype=float)
+    profiles = []
+    for velocity_flux, electric_flux in ((1.0, 0.0), (0.0, 1.0)):
+        lift = np.broadcast_to(stokes.linear, stokes.shape)
+        forcing = -remove_jump(stokes.power_variations(velocity_flux * lift, electric_flux * lift))
+        solved = conjugate_gradient(
+            stokes_operator, forcing, inverse, rtol=rtol, atol=0, maxiter=4000
+        )
         if not solved.converged:
             raise RuntimeError("CG did not converge")
-        x = full(solved.solution, qv)
-        v = s.velocity(s.stream(x[: s.stream_size])).copy()
+        solution = insert_jump(solved.solution, velocity_flux)
+        velocity = stokes.velocity(stokes.reconstruct_stream(solution[: stokes.stream_size]))
         # Subtract the charge carried by the flow to isolate the relative electric current
-        psi = s.stream(x[s.stream_size :]) + qc * s.linear
-        _, dy = s.gradients(psi)
-        out.append((v[0].copy(), (dy - s.density * v[0]) / s.root))
-    return HorizonResponse(background.problem, s, FluxProfiles(*out))
+        charge_stream = (
+            stokes.reconstruct_stream(solution[stokes.stream_size :])
+            + electric_flux * stokes.linear
+        )
+        charge_current_x = stokes.current(charge_stream)[0]
+        profiles.append(
+            (velocity[0].copy(), (charge_current_x - stokes.density * velocity[0]) / stokes.root)
+        )
+    return HorizonResponse(background.problem, stokes, FluxProfiles(*profiles))

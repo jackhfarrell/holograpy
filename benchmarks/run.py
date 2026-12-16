@@ -49,6 +49,12 @@ def workload(case):
             b, radial_intervals=20, longitudinal_points=17, transverse_intervals=24
         )
 
+    if case == "continuation":
+        seed = hp.load_background(ROOT / "examples/data/wall-slice.npz").require_accepted()
+        channel = hp.Channel.mirrored(period, hp.Wall(6, (0.101,)))
+        mesh = hp.Mesh.near_wall(channel, order=10, nx=17)
+        return lambda: hp.solve_background(channel, T=0.5, mu=2.5, seed=seed, mesh=mesh)
+
     channel, mesh = ripple, hp.Mesh()
     mu = 0.0 if case in ("neutral", "ripple") else 0.2
     kw = 0.01 if case in ("scalar", "recycled") else 0.0
@@ -202,6 +208,7 @@ def measure(args):
             del result
     row = dict(
         case=args.case,
+        threads=numba.get_num_threads(),
         source=hp.KERNEL_SOURCE_DIGEST,
         platform=platform.platform(),
         versions=[platform.python_version(), np.__version__, scipy.__version__, numba.__version__],
@@ -223,7 +230,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--case", choices=CASES)
+    parser.add_argument("--case", choices=(*CASES, "continuation"))
+    parser.add_argument(
+        "--threads", type=int, default=1, help="Numba workers, with BLAS fixed at one"
+    )
+    parser.add_argument("--cold", action="store_true", help="measure first use in an empty cache")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     for key in (
@@ -235,7 +246,27 @@ def main():
         "BLIS_NUM_THREADS",
     ):
         os.environ[key] = "1"
-    if args.case:
+    os.environ["NUMBA_NUM_THREADS"] = str(args.threads)
+    if args.cold:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory(dir=args.output) as cache:
+            os.environ["NUMBA_CACHE_DIR"] = cache
+            from numba.core.event import install_timer
+
+            import holograpy as hp
+
+            times = {}
+            for case in ("ripple", "recycled", "neutral_flow", "drive", "moving"):
+                elapsed = []
+                start = perf_counter()
+                with install_timer("numba:compile", elapsed.append):
+                    workload(case)()
+                times[case] = dict(compile=sum(elapsed), wall=perf_counter() - start)
+            data = dict(source=hp.KERNEL_SOURCE_DIGEST, threads=args.threads, times=times)
+            (args.output / "cold.json").write_text(json.dumps(data, indent=2) + "\n")
+            print(times, flush=True)
+    elif args.case:
         measure(args)
     else:
         for case in CASES:

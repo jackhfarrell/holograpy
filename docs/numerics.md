@@ -8,7 +8,7 @@ a two-dimensional calculation on the horizon, whereas the current profiles
 across the sample require a second, linear calculation throughout the bulk.
 
 ```text
-wall profiles, T, mu
+wall profiles, T, mu, wall scalar gradient
         |
         v
 mapped planar brane             straight planar brane
@@ -84,6 +84,52 @@ there is a smooth polar plane with angle $2\pi Tt_E$ for any finite $\theta$.
 The factors of $r$ in the shifts and of $r^2$ in $A_t$ make the corresponding
 one-forms regular at its origin.
 
+### Reference connection and field derivatives
+
+Only one row of the coordinate Jacobian differs from the identity. With
+$Y_i=\partial_iY$, the reference connection in the computational coordinates
+therefore follows from
+
+$$
+B^\alpha_{ij}=\Gamma^\alpha_{\beta\gamma,\mathrm{RN}} \partial_i X^\beta\partial_j X^\gamma+\delta^\alpha_Y\partial_i\partial_jY, \qquad \bar\Gamma^y_{ij}=\frac{B^Y_{ij}-Y_x B^x_{ij}-Y_r B^r_{ij}}{H},
+$$
+
+where the other three rows of $\bar\Gamma$ equal those of $B$. In
+`warped.pull_back_rn_connection` we differentiate this triangular solve as well,
+which requires the third derivatives of the map. We store $H$, $H_x$ and
+$H_r/r=2H_\rho$, and the analogous three quantities for $C$, through second
+order on the $(r,x)$ grid. Forming $C_i+yH_i$ for $i=x,r$ keeps a moving
+centerline regular at $y=0$, even when its displacement is smaller than
+machine precision relative to the mean width.
+
+In a checkpoint the axes are field, radial mode, longitudinal point and
+transverse mode. The field order in `spectral/layout.py` follows the ansatz,
+$(\theta,\ell_Z,\ell_X,\ell_Y,U,F,B,\ell_V)$, where `log_Y` denotes
+$\ell_Y$, the logarithm of the coefficient of $\omega_y^2$ inside the
+conformal factor. The two radial shifts $U$ and $F$ have dimensions of
+length, so we divide their matching conditions by $z_h$.
+
+For each field $u$ on a radial patch, the derivative panel at each
+collocation point is
+
+$$
+(u,u_r,u_x,u_y,u_{rr},u_{xx},u_{yy},u_{rx},u_{ry},u_{xy}).
+$$
+
+The planar RN preconditioner needs only the first seven entries, since its
+principal part contains no mixed derivatives. For the full equations we
+reorder the derivatives to follow the spatial coordinates $(x,r,y)$ of
+the spacetime metric in $(t,x,r,y)$. In `static_metric.evaluate_static_metric`,
+each `SpatialJet` carries the scalar, its gradient and its symmetric Hessian.
+Products and exponentials apply the second-order chain rule, with real
+entries for a residual and complex entries for a variation. The
+diagonal planar factors depend on $r$ alone, so `warped.planar_rn_geometry` tabulates
+them and their derivatives before the point loop. In the tensor arrays
+the derivative indices come first, and only the two derivative axes of
+`metric_hessian` omit the time coordinate.
+
+### Einstein–DeTurck equations and physical residuals
+
 Writing $F_{MN}=(dA)_{MN}$ for the Maxwell field strength, we define the Einstein
 defect and DeTurck vector by
 
@@ -100,6 +146,31 @@ $\partial_M(\sqrt{-g}\,F^{Mt})=0$. Subtracting the gauge term leaves
 $-g^{ij}\partial_i\partial_j g_{MN}/2$ as the principal part of the static
 metric equations, which are therefore elliptic in the exterior. We check
 $E_{MN}$ and $\xi^M$ separately after solving.
+
+The cancellation can be made explicit. Lower the leading Christoffel index,
+$\Gamma_{iab}=g_{ij}\Gamma^j_{ab}$, and let $T^i=g^{cd}\bar\Gamma^i_{cd}$,
+where the trace uses the physical inverse metric. The gravitational operator
+in `static_tensors.compute_harmonic_ricci` takes the form
+
+$$
+R_{ab}-\nabla_{(a}\xi_{b)} = -\tfrac12 g^{cd}\partial_c\partial_d g_{ab} + g^{cd}\Gamma_{iad}\Gamma^i_{bc} - (\partial_{(a}g^{cd})\Gamma_{b)cd} + \tfrac12(\mathcal L_T g)_{ab}.
+$$
+
+The indices in this identity are spacetime indices. Staticity removes all
+time derivatives, although terms with time indices on the connection still
+contribute. In the physical audit, `static_tensors.compute_ricci_tensor`
+evaluates the ordinary Ricci tensor directly,
+
+$$
+R_{ab}=\partial_c\Gamma^c_{ab}-\partial_b\Gamma^c_{ac} +\Gamma^c_{cd}\Gamma^d_{ab}-\Gamma^c_{bd}\Gamma^d_{ac}.
+$$
+
+Both paths use the same Maxwell stress and electric divergence. The tests
+also check these against contractions of the full antisymmetric field
+strength, and compare the harmonic operator with $R-\mathcal L_\xi g/2$
+on a perturbed metric for which $\xi$ is nonzero.
+
+### Boundary and wall conditions
 
 At $r=1$ we set all eight corrections to zero, fixing the flat physical metric
 and uniform potential. On a reflecting brane with outward normal $n$ we impose
@@ -127,6 +198,7 @@ $$
 
 We sample $x$ at an odd number $N_x$ of equally spaced points, so that every
 nonzero Fourier mode has a distinct partner at the opposite wave number.
+
 In $\rho$ and $y$ we divide the strip into patches, which can be made very thin
 near the corners where the branes meet the AdS boundary. If $\sigma$ and $\eta$
 map the two intervals of a patch linearly to $[-1,1]$, each correction has the
@@ -155,9 +227,27 @@ Chebyshev–Lobatto points include both ends of each interval, except on the
 first radial patch, where a Radau grid omits the horizon. Evenness in $r$
 already enforces regularity, so we can avoid evaluating singular polar
 expressions at $r=0$ and recover the horizon fields from $T_m(-1)=(-1)^m$.
-At a common face we replace the equations at the two copies of the endpoint
-by continuity of the field and its first derivative across the face. At a
-crossing of two interfaces the radial matching conditions take precedence.
+The argument of `grid.radial.interpolate` is always $\rho$, even when we
+want derivatives with respect to $r$. The two grids use different radial
+data, as summarized below.
+
+| Grid | Radial samples | Action of the derivative matrices |
+| --- | --- | --- |
+| Equilibrium | `r` omits the horizon and includes the AdS boundary | `D_r` and `D_rr` take modal coefficients to first and second derivatives in $r$. |
+| Bulk transport | `rho` includes both endpoints | `D_rho` differentiates nodal values in $\rho$. |
+
+Where two equilibrium patches meet, the equations at the two copies of the
+endpoint enforce continuity of the field and its first derivative. Where
+two interfaces cross, the radial matching conditions take precedence.
+
+Each `ChebyshevAxis` stores the evaluation and two derivative matrices,
+with patch slices indexing the coefficients directly. To continue onto
+a split mesh we re-expand $T_n(a\sigma+b)$ by recurrence within the parent
+patch. The Fourier projection uses the Dirichlet kernel
+$\sin((2m+1)\pi u)/\sin(\pi u)$, where $u=(x'-x)/\ell$ and $m$ is the
+highest retained mode. Reducing $u$ modulo one and taking a ratio of sinc
+functions gives the coincident-point limit without a third array dimension
+for the modes.
 
 To form the [equilibrium residual](https://github.com/jackhfarrell/holograpy/blob/main/src/holograpy/spectral/equilibrium.py)
 we evaluate nonlinear products at the collocation points and rescale the
@@ -181,7 +271,9 @@ Residual(c)
 
 ## Newton iteration and preconditioning
 
-**The Newton equation.** Let $c$ collect the coefficients of the eight fields
+### The Newton equation
+
+Let $c$ collect the coefficients of the eight fields
 and $\mathcal R(c)$ the full spectral residual on the mapped channel. Starting
 from the mapped RN solution, or continuing from a nearby equilibrium, we solve
 at each Newton step
@@ -204,6 +296,13 @@ derivatives as in $\mathcal R$, and combine them when evaluating the nonlinear
 expressions. The imaginary part gives the variation without subtracting nearly
 equal residuals.
 
+The Newton operator borrows the current coefficients during GMRES, while
+the line search writes trial values into a separate vector. For each product
+we recompute the background and direction derivatives on one radial patch
+at a time. We skip the points where matching will replace the bulk equations,
+whereas the physical audit visits both traces at every join. The saved
+background retains neither the derivative panels nor the strip factors.
+
 When the wall scalar is present, let $A(c)\psi=b(c)$ be the collocation
 equation for the periodic part $\psi=\chi-k_W x$. At each Newton iterate we
 factor the real wall operator once with SuperLU. For each direction we
@@ -219,7 +318,9 @@ a new sparse matrix. The variation of the stress includes both the change of
 metric and $\delta\psi$. Each line search trial and independent audit still
 solves the full scalar problem on its own geometry.
 
-**The preconditioner.** On thin patches, second derivatives amplify some
+### The planar preconditioner
+
+On thin patches, second derivatives amplify some
 directions by many orders of magnitude relative to others. To accelerate GMRES
 we construct an approximate inverse $M$ of $J$. Only in constructing $M$ do we
 replace the current geometry by the straight RN strip at the same $T$ and $\mu$.
@@ -235,10 +336,14 @@ we retain the strip boundary and matching conditions, use short finite differenc
 within each patch and decouple the $U$ and $B$ equations from the other fields
 and from one another. We reuse the sparse LU factors throughout Newton iteration,
 with nearby high harmonics sharing a factorization on large grids. We scale
-each row by its largest absolute entry before factorization and apply the
+each row by the reciprocal of its largest absolute entry and apply the
 same scaling to the source. The public SciPy real FFT gives one strip per
-nonnegative frequency. For a real SuperLU factor we solve for the real and
-imaginary parts together, as two columns of the right-hand side.
+nonnegative frequency. Each group of adjacent modes that shares a
+factorization supplies several columns to one SuperLU
+solve, with both quadratures packed together when the factor is real.
+We obtain the coefficients of $P$ by applying the same bulk and wall rows
+as in Newton to elementary variations at RN, where the mixed principal
+derivatives vanish.
 
 ```text
 Apply M to b
@@ -248,11 +353,13 @@ Apply M to b
     return the resulting coefficient correction
 ```
 
-**The Krylov iteration.** With right preconditioning we write $\delta c=Mw$,
+### Krylov iteration and line search
+
+With right preconditioning we write $\delta c=Mw$,
 so that GMRES solves $JMw=-\mathcal R(c)$. For each trial direction, $M$
 first estimates a correction by independent strip solves, and $J$ then
 evaluates its effect on the fully coupled channel. Thus the linear residual
-minimized by GMRES is $\|J\delta c+\mathcal R(c)\|_2$. The line search, in
+minimized by GMRES is $\Vert J\delta c+\mathcal R(c)\Vert_2$. The line search, in
 turn, evaluates the nonlinear equations at the proposed new fields.
 
 ```text
@@ -267,7 +374,7 @@ Newton iteration
 ```
 
 SciPy GMRES acts on the composed `LinearOperator` $JM$. The relative
-tolerance is $\min(10^{-2},\max(10^{-8},0.1\sqrt{\|\mathcal R\|_\infty}))$,
+tolerance is $\min(10^{-2},\max(10^{-8},0.1\sqrt{\Vert \mathcal R\Vert_\infty}))$,
 with an absolute floor of one hundredth of the Newton tolerance. We count
 inner iterations with the `pr_norm` callback, while `maxiter` counts restart
 cycles. Before accepting a correction we evaluate the original linear residual
@@ -279,7 +386,7 @@ coordinates. We apply the current $JM$ to them afresh. Each augmented cycle
 uses at most `restart` directions, including recycled directions, leaving at
 least one slot for a new direction. Both solvers use double precision.
 If the cycle budget runs out, only the recycled variant can try the incomplete
-correction in the line search. Both require $\|\mathcal R\|_\infty$ to reach
+correction in the line search. Both require $\Vert \mathcal R\Vert_\infty$ to reach
 the prescribed Newton tolerance, by default $10^{-8}$.
 
 ## Checks on the equilibrium
@@ -298,12 +405,24 @@ and evaluate the Einstein, DeTurck and junction defects at the origin using
 Euclidean tensor norms. This checks a surface on which we imposed no collocation
 equations. In addition to Newton convergence, transport requires that on both grids
 the dimensionless physical defects be at most $10^{-3}$, with the tighter
-bound $10^{-4}$ on $L|\xi|$. A complementary check in the planar limit is
-to project the RN Jacobian onto a single sinusoidal metric perturbation.
+bound $10^{-4}$ on $L|\xi|$.
+
+In `Background.diagnostics`, the entries `solved` and `dense` give the bulk
+checks on the original and enriched grids, respectively, while `horizon`
+and `dense_horizon` give the corresponding horizon checks. The flag `converged` reports
+Newton convergence alone, whereas `accepted` also requires the physical
+checks for a newly solved equilibrium. To change the coefficients for a
+continuation, use `editable_copy()` and pass the result as `seed` to
+`solve_background`, which recomputes the checks on the new solution.
+
+A complementary check in the planar limit is to project the RN Jacobian
+onto a single sinusoidal metric perturbation.
 At neutrality its horizon response can be compared with the independent
 radial integration of the gauge-invariant master field.
 
 ## Electric and heat transport
+
+### Horizon streams and dissipation
 
 The stationary constraints on the horizon describe an incompressible charged
 fluid. We evaluate the equilibrium on a separate transport grid, writing
@@ -335,6 +454,13 @@ follow by minimizing the power dissipated over one period,
 $$
 \mathcal P=\int_H dA\left(2\eta_0 e_{ij}e^{ij}+g_F^2 J_iJ^i\right)+\mathcal P_{\rm wall},\qquad e_{ij}=\nabla_{(i}v_{j)} .
 $$
+
+In `HorizonStokes`, `current` rotates the stream gradient, `velocity` divides
+the result by $\sqrt{g_H}$, and `density` denotes the coordinate density
+$\sqrt{g_H}\rho_H$. The method `dissipated_power` evaluates the integral above, while
+`power_variations` differentiates $\mathcal P/2$ by applying the transposes of
+the strain and stream maps in reverse order. The mixed strain occurs twice
+in the contraction, which accounts for the factors of two in `strain_metric`.
 
 For reflecting walls $\mathcal P_{\rm wall}=0$, so variation gives zero tangential
 traction. An anchored scalar adds $(L/\kappa^2)\int d\ell_h\,(v^x\partial_x\chi_h)^2$
@@ -369,6 +495,8 @@ finite steady response. At neutrality the electric field drives no momentum.
 We then solve the scalar conduction problem on the horizon by requiring
 $g_F^2 j_{H\,i}\,dx^i$ to be curl free and fixing its period integral to $E_x\ell$.
 
+### Propagation from the horizon to the boundary
+
 To recover local boundary currents we extend the electric and heat streams
 $\psi$ and $\psi_Q$ through the bulk, with $\psi_Q=4\pi T\eta_0\psi_v$ at the
 horizon. We write the stationary metric as $-N^2(dt+a)^2+\gamma$ and the field
@@ -385,11 +513,37 @@ of which only the Maxwell equation is needed at neutrality. We solve this
 boundary value problem on the computed channel geometry, fixing the horizon
 streams, keeping their wall values constant at every depth and imposing zero
 magnetic field and zero curl of the metric source at the AdS boundary.
+
+For either one-form $\alpha$ let $q$ be its regularized dual flux, computed
+by `BulkStreamProblem.flux`. The common derivative in the two Bianchi equations
+is $\rho\partial_\rho q^\rho+\partial_x q^x+\partial_y q^y$. At neutrality
+we need only $\alpha=d\psi$, whereas at finite density the same map also acts
+on $d\psi_Q+A_t\,d\psi$. We differentiate the prescribed linear stream
+analytically and subtract constant offsets from the fluxes before taking
+spectral derivatives, since roundoff in a large uniform flow can otherwise
+overwhelm its spatial modulation.
+
+At neutrality, `_solve_neutral_horizon` first fixes the stream jump to one,
+then rescales the resulting current so that the mean electric field equals
+the applied drive. In `_solve_neutral_bulk` the unknown is the departure
+from the linear stream, whose slope is the section current divided by $W$.
+We integrate the reconstructed longitudinal current across the width at
+each $(\rho,x)$, so that we can check its constancy independently of the
+prescribed wall jump.
+
+At finite density, `_lift_horizon_streams` projects the two horizon streams
+onto the bulk grid and extends them unchanged along $\rho$. The correction
+vanishes on the horizon and at both walls by construction. We evaluate
+the two equations on the extension and the correction separately, including
+at the horizon where the prescribed stream values replace the equations.
+
 Here GMRES uses a separate preconditioner, obtained from the stream equations
 on the planar brane. For the neutral bulk equations we assemble the radial
 and transverse stencils once as sparse Kronecker products and shift the
 interior diagonal for each wave number. The charged bulk equations retain
 their coupled planar inverse, with a separate check of both stream equations.
+
+### Reconstructing and checking the current
 
 At the boundary the mapped flux density $(\partial_y\psi,-\partial_x\psi)$
 gives the Cartesian current
@@ -404,3 +558,29 @@ recovers the horizon flux because the wall values of the stream are independent
 of depth. This identity holds even for a poorly resolved profile, so estimating
 the error in a local current requires comparing the profiles themselves as the
 transport grid is refined.
+
+The following example, run from the repository root, holds the charged
+equilibrium fixed while doubling the number of radial intervals, so that
+we can compare both Cartesian currents at the same boundary points.
+
+```python
+import numpy as np
+import holograpy as hp
+
+background = hp.load_background("examples/data/wall-slice.npz")
+resolution = dict(longitudinal_points=17, transverse_intervals=24)
+coarse = hp.charged_current(background, radial_intervals=16, **resolution)
+fine = hp.charged_current(background, radial_intervals=32, **resolution)
+if not (coarse.converged and fine.converged):
+    raise RuntimeError("Both transport solves must converge before comparing profiles")
+
+for name in ("cartesian_current", "cartesian_heat_current"):
+    profile = getattr(fine, name)
+    difference = np.max(np.abs(profile - getattr(coarse, name)))
+    print(name, difference / np.max(np.abs(profile)))
+```
+
+Here the denominator is the largest absolute component of the fine profile,
+so a zero of the local current causes no singularity. This comparison tests
+radial resolution alone. To test the other two directions, increase their
+resolutions separately and compare the profiles at common physical points.

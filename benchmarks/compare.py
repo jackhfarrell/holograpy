@@ -23,7 +23,10 @@ def metrics(row):
 
 def compare(before, after):
     print("case              seconds          change    MiB       Newton  Krylov  JVP   profile")
-    for case in CASES:
+    cases = CASES
+    if (before / "continuation.json").exists() or (after / "continuation.json").exists():
+        cases += ("continuation",)
+    for case in cases:
         rows = [json.loads((p / f"{case}.json").read_text()) for p in (before, after)]
         if not all(row["passed"] for row in rows):
             raise ValueError(f"{case} failed acceptance")

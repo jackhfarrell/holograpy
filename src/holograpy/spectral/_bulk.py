@@ -1,132 +1,91 @@
-"""Stream the static Einstein–Maxwell equations through per-thread tensor buffers."""
-
-from typing import NamedTuple
+"""Differentiate modal fields on one radial patch at a time."""
 
 import numpy as np
-from numba import get_num_threads
 
-from .grid import ScalarDerivatives3D
-from .pointwise import evaluate_residual, reference_radial, reference_workspace
-from .reference import RNReference
-from .static_metric import MetricJets, MetricJetScratch
-from .static_tensors import StaticScratch, StaticTensors
+from . import layout
+from .pointwise import EquilibriumGeometry, evaluate_equilibrium_panel
 
 
-class MetricWorkspace(NamedTuple):
-    """Store real field derivatives and one metric per thread."""
+def allocate_derivative_panel(grid):
+    """Allocate a flat derivative buffer large enough for any single radial patch."""
+    largest = max(s.stop - s.start for s in grid.radial.patches)
+    return np.empty(
+        layout.FIELD_COUNT * layout.COMPONENT_COUNT * largest * len(grid.x) * len(grid.y)
+    )
 
-    nodal: np.ndarray
-    derivatives: tuple
-    derivative_values: np.ndarray
-    differentiation_scratch: np.ndarray
-    flat: MetricJets
-    jet_scratch: MetricJetScratch
 
-    @classmethod
-    def workspace(cls, grid, dtype=float):
-        shape = (len(grid.r), len(grid.x), len(grid.y))
-        derivative_values = np.empty((8, 9, *shape))
-        return cls(
-            np.empty((8, *shape)),
-            tuple(ScalarDerivatives3D(*derivative_values[field]) for field in range(8)),
-            derivative_values,
-            np.empty(shape),
-            MetricJets.workspace(get_num_threads(), dtype),
-            MetricJetScratch.workspace(dtype),
+def differentiate_radial_patch(grid, coefficients, patch, storage):
+    """Evaluate the fields and derivatives in a contiguous slice of the panel buffer.
+
+    :param grid: Modal equilibrium grid.
+    :param coefficients: Modal fields on all patches.
+    :param patch: Radial slice to differentiate.
+    :param storage: Reusable real buffer for one panel.
+    :returns: View of the workspace indexed by field, derivative, r, x and y.
+    """
+    radial_count = patch.stop - patch.start
+    shape = (radial_count, len(grid.x), len(grid.y))
+    derivatives = storage[: layout.FIELD_COUNT * layout.COMPONENT_COUNT * np.prod(shape)].reshape(
+        layout.FIELD_COUNT, layout.COMPONENT_COUNT, *shape
+    )
+    scratch = np.empty(shape)
+    for field_coefficients, field in zip(coefficients[:, patch], derivatives):
+        grid.differentiate_into(
+            field_coefficients,
+            layout.ScalarDerivatives3D(*field[1:]),
+            scratch=scratch,
+            nodal=field[0],
+            patch=patch,
         )
+    return derivatives
 
 
-class DisplacementBulk:
-    """Reuse tensor buffers at a fixed mapped RN reference."""
+class BulkOperator:
+    """Keep the affine reference fixed and recycle the two real derivative panels."""
 
-    def __init__(self, grid, parameters, *, linearization=True, metric_workspaces=None):
-        self.grid, self.parameters = grid, parameters
-        self.reference = RNReference.from_parameters(parameters)
-        count = get_num_threads()
-        self.real = StaticTensors.workspace(count)
-        self.complex = StaticTensors.workspace(count, complex) if linearization else None
-        self.real_scratch = StaticScratch.workspace()
-        self.complex_scratch = StaticScratch.workspace(complex) if linearization else None
-        if metric_workspaces is not None:
-            self.real_metric, self.complex_metric = metric_workspaces
-        else:
-            self.real_metric = MetricWorkspace.workspace(grid)
-            self.complex_metric = (
-                MetricWorkspace.workspace(grid, complex) if linearization else None
+    def __init__(self, problem):
+        """Prepare the fixed reference and select rows away from patch joins."""
+        self.grid = grid = problem.grid
+        self.geometry = EquilibriumGeometry.from_problem(problem)
+        self.panels = []
+        # Matching replaces both copies of each join, but the audit still visits them
+        for patch in grid.radial.patches:
+            active = np.arange(int(patch.start > 0), patch.stop - patch.start - 1)
+            self.panels.append((patch, active))
+        self.transverse = np.delete(np.arange(len(grid.y)), grid.transverse.interfaces.ravel())
+        self.derivative_storage = allocate_derivative_panel(grid)
+        self.background_storage = None
+
+    def apply(self, fields, rows, iterate=None):
+        """Evaluate the bulk, wall and AdS rows patch by patch.
+
+        :param fields: Modal coefficients, or a perturbation for a Jacobian product.
+        :param rows: Output array for the assembled equations, excluding interface matching.
+        :param iterate: Linearization point, or ``None`` to evaluate the nonlinear residual.
+        """
+        grid = self.grid
+        if iterate is not None and self.background_storage is None:
+            self.background_storage = np.empty_like(self.derivative_storage)
+        for patch, active in self.panels:
+            derivatives = differentiate_radial_patch(grid, fields, patch, self.derivative_storage)
+            background_derivatives = (
+                None
+                if iterate is None
+                else differentiate_radial_patch(grid, iterate, patch, self.background_storage)
             )
-        self.radial_start = grid.interior.indices(len(grid.r))[0]
-        self.height_second, self.height_third = np.empty_like(grid.h), np.empty_like(grid.h)
-        np.matmul(grid.Dx, grid.dh, out=self.height_second)
-        np.matmul(grid.Dx, self.height_second, out=self.height_third)
-        self.geometry = None
-        self.reference_polynomial = None
-        if grid.warp_roughness:
-            from .warped import height_jets
-
-            self.geometry = height_jets(grid, self.reference.zh)
-        self.radial_reference, self.radial_first = reference_radial(
-            grid, self.reference, self.parameters
-        )
-        if self.geometry is not None:
-            from .warped import reference_polynomials
-
-            self.reference_polynomial = reference_polynomials(
-                self.radial_reference, self.radial_first, self.geometry, grid.r
+            panel = rows[:, patch]
+            panel_rows = panel if iterate is None else np.zeros(panel.shape, complex)
+            evaluate_equilibrium_panel(
+                self.geometry,
+                derivatives,
+                background_derivatives,
+                patch.start,
+                active,
+                self.transverse,
+                panel_rows,
             )
-        self.reference_work = reference_workspace()
-
-    def residual_into(self, fields, rows):
-        self.differentiate_fields(fields)
-        self._evaluate_streamed(self.real_metric, rows)
-
-    def differentiate_fields(self, fields, workspace=None):
-        """Evaluate nodal fields and their derivatives."""
-        if workspace is None:
-            workspace = self.real_metric
-        for value, derivative, nodal in zip(fields, workspace.derivatives, workspace.nodal):
-            self.grid.differentiate_into(
-                value, derivative, scratch=workspace.differentiation_scratch, nodal=nodal
-            )
-        return workspace
-
-    def linearized_residual_into(self, direction, rows):
-        """Add the imaginary direction to the real metric derivatives at each point."""
-        self.differentiate_fields(direction, workspace=self.complex_metric)
-        self._evaluate_streamed(self.complex_metric, rows, background=self.real_metric)
-
-    def freeze_linearization(self, fields):
-        """Cache the real background for split Jacobian products."""
-        self.differentiate_fields(fields)
-
-    def _evaluate_streamed(self, workspace, rows, *, background=None):
-        p, reference, grid = self.parameters, self.reference, self.grid
-        is_complex = background is not None
-        evaluate_residual(
-            grid.r,
-            grid.y,
-            grid.h,
-            grid.dh,
-            self.height_second,
-            self.height_third,
-            workspace.nodal,
-            workspace.derivative_values,
-            self.radial_start,
-            reference.zh,
-            reference.Q2,
-            p.mu,
-            p.L,
-            p.kappa2 / p.gF2,
-            workspace.flat,
-            workspace.jet_scratch,
-            self.complex if is_complex else self.real,
-            self.complex_scratch if is_complex else self.real_scratch,
-            self.radial_reference,
-            self.radial_first,
-            *self.reference_work,
-            grid.half,
-            rows,
-            self.geometry,
-            self.reference_polynomial,
-            None if background is None else background.nodal,
-            None if background is None else background.derivative_values,
-        )
+            if iterate is not None:
+                np.multiply(panel_rows.imag, layout.INVERSE_STEP, out=panel)
+        rows[:, -1] = derivatives[:, 0, -1]
+        for field in layout.RADIAL_SHIFTS:
+            rows[field, -1] /= self.geometry.zh

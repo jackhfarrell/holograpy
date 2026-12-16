@@ -34,9 +34,11 @@ After each accepted step, `callback(iteration, maximum, iterations, damping, fie
 
 | Attribute or method | Meaning |
 | --- | --- |
+| `fields.bulk`, `history` | Read-only modal coefficients and Newton history for a solved or loaded background. |
+| `editable_copy()` | A writable copy of the coefficients on the same grid, with empty diagnostics and history. After editing, pass the copy as `seed` to `hp.solve_background` to obtain a new accepted solution. |
 | `converged` | Whether Newton reached its tolerance. `None` if a checkpoint has no record of it. |
 | `accepted`, `require_accepted()` | Whether the solve also passed the physical checks. `require_accepted()` returns the background or raises `ValueError`. |
-| `diagnostics`, `history`, `audit()` | The recorded checks (including `root_reason`, `root_residual`, and `dense["einstein_max"]`), the Newton history, and a fresh evaluation of the checks from the fields. |
+| `diagnostics`, `history`, `audit()` | The recorded checks (including `root_reason`, `root_residual`, and `dense["einstein_max"]`), the Newton history, and a fresh evaluation of the checks from the fields. An audit leaves the recorded acceptance status unchanged. |
 | `wall_scalar(side)` | The wall scalar on the lower (`side=0`) or upper (`side=-1`) wall: its horizon gradient, junction stress, and residual. |
 | `save(path)`, `hp.load_background(path)` | Write or read the fields, diagnostics, and history as a NumPy checkpoint. |
 | `parameters`, `grid` | The `hp.Parameters` of the solve and the collocation grid. |
@@ -46,7 +48,9 @@ After each accepted step, `callback(iteration, maximum, iterations, damping, fie
 
 ## Transport
 
-Every solver requires an accepted background. Its grid is independent of the equilibrium mesh, so it can be refined without solving the equilibrium again.
+Every transport solver requires an accepted background. The transport grid is independent of the equilibrium mesh, so it can be refined without solving the equilibrium again.
+
+The equilibrium nodes `background.grid.r` omit the horizon. Both boundary solvers return `rho`, the squared radius $\rho=r^2$, including the horizon at zero and the AdS boundary at one. The stream arrays have axes `(rho, x, y)`, while the section currents have axes `(rho, x)`. For code that accesses a transport grid directly, `rho` and `D_rho` replace the former `r` and `Dr` attributes.
 
 | Call | Outputs |
 | --- | --- |
